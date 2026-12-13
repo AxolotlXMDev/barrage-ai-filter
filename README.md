@@ -6,11 +6,22 @@
 
 ## 界面预览
 
-| 主面板 | 设置与配置 |
-| :---: | :---: |
-| ![主面板](./assets/main-panel.png) | ![设置与配置](./assets/settings-panel.png) |
-| **弹幕决策明细** | **弹幕栏入口** |
-| ![弹幕决策明细](./assets/decision-details.png) | ![打开入口](./assets/entry-icon.png) |
+<table>
+  <tr>
+    <th align="center">主面板</th>
+    <th align="center">设置与配置</th>
+  </tr>
+  <tr>
+    <td align="center" width="35%"><img src="./assets/main-panel.webp" alt="主面板" width="280" /></td>
+    <td align="center" width="65%"><img src="./assets/settings-panel.webp" alt="设置与配置" width="512" /></td>
+  </tr>
+  <tr>
+    <th align="center" colspan="2">弹幕决策明细</th>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="./assets/decision-details.webp" alt="弹幕决策明细" width="800" /></td>
+  </tr>
+</table>
 
 ## 功能
 
@@ -27,6 +38,8 @@
 2. 打开扩展管理页：Chrome 访问 `chrome://extensions/`，Edge 访问 `edge://extensions/`。
 3. 开启“开发者模式”，点击“加载已解压的扩展程序”，选择包含 `manifest.json` 的目录。
 4. 打开或刷新 B 站视频页，弹幕栏中出现机器人图标即安装成功。
+
+<img src="./assets/entry-icon.webp" alt="打开入口" width="360" />
 
 安装后请保留该目录。更新文件后，在扩展管理页点击“重新加载”并刷新 B 站页面。
 
