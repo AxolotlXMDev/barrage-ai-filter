@@ -1,37 +1,41 @@
-# 剧透弹幕AI过滤器
+# 弹幕 AI 过滤器
 
-一个运行在 Chrome / Edge 浏览器（其它游览器未测试）中的 B 站剧透弹幕过滤扩展，使用 **TypeSafe Jev** 分析弹幕的剧透风险，帮助减少观看时遇到的剧透。
+一个运行在 Chrome / Edge 浏览器（其他浏览器未测试）中的 B 站弹幕过滤扩展，通过 **TypeSafe Jev** 或 **OpenRouter Decisions** 等接口对弹幕做语义判定，也可以配合正则和长度规则一起筛选。
 
-> 考虑到速度和成本问题，AI 只分析弹幕文字，不会读取视频内容，所以可能出现误判。
+> 考虑到速度和成本，AI 只看弹幕文字，不读取视频画面，可能出现误判。
 
-![插件面板](./assets/panel.png)
+## 界面预览
 
-## 安装
-
-1. 点击[下载最新版扩展 ZIP](https://github.com/F-know/spoiler-barrage-ai-filter/releases/latest/download/spoiler-barrage-ai-filter.zip)。
-2. 将 ZIP 解压到固定目录。
-3. 打开扩展管理页：Chrome 在地址栏输入 `chrome://extensions/` 进入，Edge 在地址栏输入 `edge://extensions/` 进入。
-4. 开启“开发者模式”，点击“加载已解压的扩展程序”，选择解压后包含 `manifest.json` 的目录。
-5. 打开或刷新 B 站视频页，若出现下方机器人图标则安装成功。
-
-![安装成功后的机器人图标](./assets/success.png)
-
-安装后请保留该目录。更新扩展文件后，在扩展管理页点击“重新加载”，并刷新 B 站页面。
-
-## 使用方法
-
-1. 点击机器人图标，打开插件面板。
-2. 进入设置，在 API 中填写 Base URL 、 Model 和 API Key ，支持 Jev 官方 API 或 OpenRouter 等中转站。
-3. 点击“测试”确认连接正常，再返回主面板点击“开始分析”。测试和分析均会调用第三方 API，费用由服务商收取。
-4. 分析完成后，根据观看需要调整屏蔽阈值。开启“自动”后，刷新或切换视频时会自动处理。
+| 主面板 | 设置与配置 |
+| :---: | :---: |
+| ![主面板](./assets/main-panel.png) | ![设置与配置](./assets/settings-panel.png) |
+| **弹幕决策明细** | **弹幕栏入口** |
+| ![弹幕决策明细](./assets/decision-details.png) | ![打开入口](./assets/entry-icon.png) |
 
 ## 功能
 
-- 支持 B 站普通视频页和番剧播放页的剧透弹幕分析和屏蔽。
-- 支持手动分析和自动模式；自动模式下，分析期间会暂停视频，完成后恢复播放。
-- 发送前对弹幕文本去重，减少重复分析；缓存上一次完整分析的视频结果，刷新同一视频可直接复用。
-- 支持自定义系统提示词、单次请求弹幕数量、并发数、请求超时和屏蔽后的替换文本。
+- 支持 B 站普通视频页和番剧播放页。
+- 支持多套配置文件（未填项自动继承 `default`），可分别设置接口、模型、提示词、屏蔽阈值及隐藏/替换方式，并支持 JSON 导入导出。
+- 支持正则和长度规则，可在调用 AI 前直接强制屏蔽或放行。
+- 支持全量分析与按播放进度分批处理的动态窗口模式；支持手动运行和切页自动运行。
+- 提供请求数、Token 与费用统计、可点击跳转进度的弹幕保留率折线图，以及可筛选搜索的决策明细。
+- 自动缓存已分析的视频结果，支持在设置中管理缓存，也支持导出和导入分析结果。
 
+## 安装
+
+1. 从 [Releases](https://github.com/AxolotlXMDev/barrage-ai-filter/releases) 下载最新版扩展压缩包并解压到固定目录（或按下方步骤从源码构建 `dist` 目录）。
+2. 打开扩展管理页：Chrome 访问 `chrome://extensions/`，Edge 访问 `edge://extensions/`。
+3. 开启“开发者模式”，点击“加载已解压的扩展程序”，选择包含 `manifest.json` 的目录。
+4. 打开或刷新 B 站视频页，弹幕栏中出现机器人图标即安装成功。
+
+安装后请保留该目录。更新文件后，在扩展管理页点击“重新加载”并刷新 B 站页面。
+
+## 使用方法
+
+1. 点击 B 站弹幕栏里的机器人图标打开面板（按住顶部标题栏可拖动位置）。
+2. 点击右上角设置图标，在“配置文件”中填写 Base URL、Model 和 API Key，按需调整提示词、阈值、动态窗口或匹配规则后保存。
+3. 返回主面板选择配置，点击“开始分析”。分析会调用第三方 API，费用由对应服务商收取。
+4. 切到“自动”模式后，刷新或切换视频会自动处理；面板中也支持随时暂停屏蔽、查看决策明细或导出分析结果。
 
 ## 从源码构建
 
@@ -42,17 +46,14 @@ npm ci
 npm run build
 ```
 
-构建完成后，按照上面的安装步骤加载 `dist` 目录。
+构建完成后，按上面的安装步骤加载 `dist` 目录即可。
 
 ```sh
-npm run typecheck  # 类型检查
-npm test          # 自动化测试
+npm run typecheck          # 类型检查
+npm test                   # 自动化测试
+npm run package:extension  # Windows 下打包 ZIP（输出到 release 目录）
 ```
-
-Windows 下可运行 `npm run package:extension` 生成发布 ZIP 包，输出位于 `release` 目录。
 
 ## 开源许可
 
-本项目采用 [MIT License](./LICENSE) 开源。
-
-作者：[F-know](https://github.com/F-know)
+本项目采用 [MIT License](./LICENSE) 开源，基于 [F-know/spoiler-barrage-ai-filter](https://github.com/F-know/spoiler-barrage-ai-filter) 改造。
