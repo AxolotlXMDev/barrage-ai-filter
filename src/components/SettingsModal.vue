@@ -716,7 +716,7 @@ async function clearAllCaches() {
                   }})
                 </option>
                 <option value="replace">替换为指定文本</option>
-                <option value="hide">直接隐藏（置空）</option>
+                <option value="hide">直接隐藏</option>
               </select>
             </label>
 

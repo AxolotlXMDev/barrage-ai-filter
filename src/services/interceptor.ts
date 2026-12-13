@@ -3,16 +3,57 @@
 //   · 滚动弹幕容器: .bpx-player-row-dm-wrap 等
 //   · 每条弹幕:     div.bili-danmaku-x-dm,textContent 即弹幕文本
 // 因播放器会复用弹幕节点(仅改 textContent),MutationObserver 的 childList 不可靠,
-// 采用"轻量轮询扫描 + MutationObserver 加速"方式:命中"应屏蔽"则将文本改写为
-// <已屏蔽>(保留节点/样式/动画,使其在原位置照常滚动)。
+// 采用"轻量轮询扫描 + MutationObserver 加速"方式:
+//   · 直接隐藏(hide):给外层弹幕节点打 data-lf-dm-hidden="1",通过 CSS visibility/opacity 隐藏整条弹幕
+//     (含高赞 👍、+1 图标、SVG 与伪元素),同时保留节点布局与动画生命周期以兼容节点复用;
+//   · 替换文本(replace):将文本节点改写为指定占位文本(如 <已屏蔽>),保留节点/样式/动画。
 
 import { store } from "./state";
 
-/** 当前剧透弹幕替换文本(实时读取,用户可在设置里改)。
-    留空表示"直接隐藏":把被屏蔽弹幕文本置空(节点无内容即不可见),而不是显示 <已屏蔽>。 */
-function maskText(): string {
-  return store.getResolvedProfile().replaceText;
+const HIDDEN_ATTR = "data-lf-dm-hidden";
+const HIDDEN_STYLE_ID = "lf-dm-hidden-style";
+const HIDDEN_CSS = `
+[${HIDDEN_ATTR}="1"],
+[${HIDDEN_ATTR}="1"] *,
+[${HIDDEN_ATTR}="1"]::before,
+[${HIDDEN_ATTR}="1"]::after,
+[${HIDDEN_ATTR}="1"] *::before,
+[${HIDDEN_ATTR}="1"] *::after {
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  user-select: none !important;
 }
+`;
+
+type MaskPolicy = { mode: "hide" } | { mode: "replace"; text: string };
+
+/** 读取当前屏蔽策略: 直接隐藏或替换为指定非空文本。 */
+function getMaskPolicy(): MaskPolicy {
+  const profile = store.getResolvedProfile();
+  if (profile.replaceMode === "hide" || profile.replaceText === "") {
+    return { mode: "hide" };
+  }
+  return { mode: "replace", text: profile.replaceText };
+}
+
+function ensureHiddenStyle(): void {
+  if (typeof document === "undefined") return;
+  if (document.getElementById(HIDDEN_STYLE_ID)) return;
+  const root = document.head || document.documentElement;
+  if (!root) return;
+  const style = document.createElement("style");
+  style.id = HIDDEN_STYLE_ID;
+  style.textContent = HIDDEN_CSS;
+  root.appendChild(style);
+}
+
+function removeHiddenStyle(): void {
+  if (typeof document === "undefined") return;
+  const style = document.getElementById(HIDDEN_STYLE_ID);
+  if (style && style.parentNode) style.parentNode.removeChild(style);
+}
+
 const WRAP_SELECTORS = [
   ".bpx-player-row-dm-wrap",
   ".bpx-player-adv-dm-wrap",
@@ -20,65 +61,128 @@ const WRAP_SELECTORS = [
 ];
 const ITEM_SELECTOR = ".bili-danmaku-x-dm, .bili-danmaku-x-dm-scroll, .bili-danmaku-x-dm-bottom";
 
-// 被屏蔽弹幕节点 -> 原文。用于点击"恢复"后把已出现的 <已屏蔽> 还原回去。
-const maskedNodes = new Map<Element, { original: string; replacement: string }>();
+// 外层弹幕节点集合:用于直接隐藏模式下统一恢复或清理复用节点。
+const hiddenNodes = new Set<Element>();
+// 被替换文本的节点 -> 原文与外层弹幕节点。用于还原或切换回隐藏模式。
+const replacedNodes = new Map<
+  Element,
+  { dmNode: Element; original: string; replacement: string }
+>();
 
 /** 判断某条弹幕文本是否应屏蔽(有风险=true 才屏蔽) */
 function shouldMask(text: string): boolean {
   return store.shouldHide(text.trim());
 }
 
-/** 判断节点是否为"高级/顶部固定"弹幕(文本包在子元素里,外层还有 +1 图标等) */
+/** 将内部子节点(如 .bili-danmaku-x-high-text)解析回外层弹幕节点 */
+function resolveDanmakuNode(node: Element): Element {
+  if (typeof node.closest === "function") {
+    const outer = node.closest(ITEM_SELECTOR);
+    if (outer) return outer;
+  }
+  return node;
+}
+
+/** 判断节点是否为"高级/顶部固定"弹幕(文本包在子元素里,外层还有 +1 / 👍 图标等) */
 function pickTextTarget(node: Element): Element {
-  // 顶部/高级弹幕:纯文本在 .bili-danmaku-x-high-text 子元素里,外层 textContent 会拼上 +1 等图标文本,
-  // 导致按纯文本匹配失败(这是"买华为硕士版啊!"这类顶部弹幕不被屏蔽的根因)。
+  // 顶部/高级/高赞弹幕:纯文本在 .bili-danmaku-x-high-text 子元素里,外层 textContent 会拼上 +1 / 👍 等图标文本,
+  // 导致按纯文本匹配失败。
   const ht = node.querySelector(".bili-danmaku-x-high-text");
   if (ht) return ht;
   return node;
 }
 
-/** 处理一个弹幕节点:若应屏蔽,改写其文本为 <已屏蔽>,并记录原文以便还原 */
-function processDanmakuNode(node: Element) {
-  const target = pickTextTarget(node);
-  const known = maskedNodes.get(target);
+function hideDanmakuNode(dmNode: Element): void {
+  ensureHiddenStyle();
+  if (dmNode.getAttribute(HIDDEN_ATTR) !== "1") {
+    dmNode.setAttribute(HIDDEN_ATTR, "1");
+  }
+  hiddenNodes.add(dmNode);
+}
+
+function unhideDanmakuNode(dmNode: Element): void {
+  if (dmNode.getAttribute(HIDDEN_ATTR) === "1") {
+    dmNode.removeAttribute(HIDDEN_ATTR);
+  }
+  hiddenNodes.delete(dmNode);
+}
+
+/** 处理一个弹幕节点:按当前策略隐藏整条弹幕或改写其文本 */
+export function processDanmakuNode(node: Element): void {
+  const dmNode = resolveDanmakuNode(node);
+  const target = pickTextTarget(dmNode);
+  const policy = getMaskPolicy();
+  const known = replacedNodes.get(target);
+
   if (known) {
     // B 站会复用节点；文本已被播放器换掉时，不得恢复上一次弹幕。
     if (target.textContent !== known.replacement) {
-      maskedNodes.delete(target);
+      replacedNodes.delete(target);
     } else if (!shouldMask(known.original)) {
       target.textContent = known.original;
-      maskedNodes.delete(target);
+      replacedNodes.delete(target);
+      unhideDanmakuNode(dmNode);
+      return;
+    } else if (policy.mode === "hide") {
+      target.textContent = known.original;
+      replacedNodes.delete(target);
+      hideDanmakuNode(dmNode);
       return;
     } else {
-      const replacement = maskText();
-      if (replacement !== known.replacement) {
-        known.replacement = replacement;
-        target.textContent = replacement;
+      unhideDanmakuNode(dmNode);
+      if (policy.text !== known.replacement) {
+        known.replacement = policy.text;
+        target.textContent = policy.text;
       }
       return;
     }
   }
+
   const original = target.textContent || "";
   if (original.trim() && shouldMask(original)) {
-    const replacement = maskText();
-    maskedNodes.set(target, { original, replacement });
-    target.textContent = replacement;
+    if (policy.mode === "hide") {
+      hideDanmakuNode(dmNode);
+    } else {
+      unhideDanmakuNode(dmNode);
+      replacedNodes.set(target, { dmNode, original, replacement: policy.text });
+      target.textContent = policy.text;
+    }
+  } else {
+    unhideDanmakuNode(dmNode);
   }
 }
 
-/** 只还原仍属于本插件的改写，避免污染播放器已复用的节点。 */
+/** 只还原仍属于本插件的改写与隐藏标记，避免污染播放器已复用的节点。 */
 export function restoreAllMasked(): void {
-  for (const [target, saved] of maskedNodes) {
-    if (target.isConnected && target.textContent === saved.replacement) target.textContent = saved.original;
+  for (const [target, saved] of replacedNodes) {
+    if (target.isConnected && target.textContent === saved.replacement) {
+      target.textContent = saved.original;
+    }
   }
-  maskedNodes.clear();
+  replacedNodes.clear();
+
+  for (const dmNode of hiddenNodes) {
+    if (dmNode.getAttribute(HIDDEN_ATTR) === "1") {
+      dmNode.removeAttribute(HIDDEN_ATTR);
+    }
+  }
+  hiddenNodes.clear();
 }
 
-/** 双向同步：提高阈值会恢复原文，降低阈值会屏蔽当前可见弹幕。 */
+/** 双向同步：提高阈值会恢复原文/取消隐藏，降低阈值会屏蔽当前可见弹幕。 */
 export function applyAllMasked(): void {
-  for (const target of maskedNodes.keys()) {
-    if (!target.isConnected) maskedNodes.delete(target);
-    else processDanmakuNode(target);
+  ensureHiddenStyle();
+  for (const [target, saved] of Array.from(replacedNodes.entries())) {
+    if (!target.isConnected) {
+      replacedNodes.delete(target);
+      if (!saved.dmNode.isConnected) hiddenNodes.delete(saved.dmNode);
+    } else {
+      processDanmakuNode(saved.dmNode);
+    }
+  }
+  for (const dmNode of Array.from(hiddenNodes)) {
+    if (!dmNode.isConnected) hiddenNodes.delete(dmNode);
+    else processDanmakuNode(dmNode);
   }
   for (const node of collectDmNodes()) processDanmakuNode(node);
 }
@@ -116,42 +220,55 @@ export function registerInterceptor(): () => void {
   let lastItems = store.get().analysisItems;
   let lastFiltered = store.get().filteredDm;
   let lastEnabled = store.get().interceptEnabled;
-  let lastReplacement = store.getResolvedProfile().replaceText;
+  let lastProfile = store.getResolvedProfile();
+  let lastReplaceMode = lastProfile.replaceMode;
+  let lastReplaceText = lastProfile.replaceText;
   const unsubscribe = store.subscribe(state => {
-    const replacement = store.getResolvedProfile().replaceText;
+    const profile = store.getResolvedProfile();
     if (
       state.analysisItems !== lastItems ||
       state.filteredDm !== lastFiltered ||
       state.interceptEnabled !== lastEnabled ||
-      replacement !== lastReplacement
+      profile.replaceMode !== lastReplaceMode ||
+      profile.replaceText !== lastReplaceText
     ) {
       lastItems = state.analysisItems;
       lastFiltered = state.filteredDm;
       lastEnabled = state.interceptEnabled;
-      lastReplacement = replacement;
+      lastReplaceMode = profile.replaceMode;
+      lastReplaceText = profile.replaceText;
       sweep();
     }
   });
 
-  // 观察器:新增节点即时处理
+  // 观察器:新增节点与文本变更即时处理
   const attach = () => {
     for (const sel of WRAP_SELECTORS) {
       for (const container of document.querySelectorAll(sel)) {
         const obs = new MutationObserver((mutations) => {
           if (!active) return;
           for (const m of mutations) {
+            if (m.type === "characterData") {
+              if (m.target.parentElement) processDanmakuNode(m.target.parentElement);
+              continue;
+            }
             for (const added of m.addedNodes) {
-              if (added instanceof Element) processDanmakuNode(added);
+              if (added instanceof Element) {
+                processDanmakuNode(added);
+              } else if (m.target instanceof Element) {
+                processDanmakuNode(m.target);
+              }
             }
           }
           sweep();
         });
-        obs.observe(container, { childList: true, subtree: true });
+        obs.observe(container, { childList: true, subtree: true, characterData: true });
         observers.push(obs);
       }
     }
   };
 
+  ensureHiddenStyle();
   // 轮询扫描(应对节点复用改文本、以及容器在 SPA 中重建)
   timer = setInterval(sweep, 300);
   sweep();
@@ -161,6 +278,7 @@ export function registerInterceptor(): () => void {
     active = false;
     unsubscribe();
     restoreAllMasked();
+    removeHiddenStyle();
     if (timer) clearInterval(timer);
     for (const o of observers) o.disconnect();
     observers.length = 0;
