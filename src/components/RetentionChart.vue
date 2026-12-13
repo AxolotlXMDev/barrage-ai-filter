@@ -15,12 +15,12 @@ const emit = defineEmits<{
   detail: [];
 }>();
 
-const W = 280;
-const H = 96;
-const PAD_L = 28;
-const PAD_R = 8;
-const PAD_T = 8;
-const PAD_B = 18;
+const W = 340;
+const H = 108;
+const PAD_L = 34;
+const PAD_R = 10;
+const PAD_T = 10;
+const PAD_B = 20;
 const PLOT_W = W - PAD_L - PAD_R;
 const PLOT_H = H - PAD_T - PAD_B;
 
@@ -216,7 +216,7 @@ function onClick() {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 6px;
-  font-size: 12px;
+  font-size: 13px;
   color: #5b6472;
 }
 .chart-title {
@@ -229,8 +229,8 @@ function onClick() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border: 1px solid #e4e7ec;
   border-radius: 5px;
   padding: 0;
@@ -243,7 +243,7 @@ function onClick() {
   color: #1f2329;
 }
 .chart-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: #8a919f;
   font-variant-numeric: tabular-nums;
 }
@@ -253,7 +253,7 @@ function onClick() {
 .xy-svg {
   display: block;
   width: 100%;
-  height: 104px;
+  height: 120px;
   cursor: pointer;
 }
 .grid-line {
@@ -267,16 +267,16 @@ function onClick() {
 }
 .axis-text {
   fill: #8a919f;
-  font-size: 8.5px;
+  font-size: 9.5px;
   font-variant-numeric: tabular-nums;
 }
 .chart-tooltip {
   margin-top: 4px;
-  padding: 4px 8px;
+  padding: 5px 9px;
   border-radius: 6px;
   background: #1f2329;
   color: #fff;
-  font-size: 11px;
+  font-size: 12px;
   display: flex;
   justify-content: space-between;
   gap: 8px;

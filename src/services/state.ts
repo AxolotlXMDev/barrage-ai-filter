@@ -19,6 +19,9 @@ import { fetchViewDanmakuCount, formatCount, segUrl } from "./bilibili";
 
 const SETTINGS_KEY = "barrageAiFilterSettings_v2";
 const PANEL_VISIBLE_KEY = "barragePanelVisible_v2";
+const PANEL_POS_KEY = "barragePanelPos_v2";
+
+export type PanelPosition = { left: number; top: number };
 
 export type Phase = "idle" | "paused" | "analyzing" | "done" | "error";
 
@@ -387,6 +390,31 @@ export async function loadPanelVisibility(): Promise<boolean> {
 
 function savePanelVisibility(visible: boolean): void {
   void LFStore.set(PANEL_VISIBLE_KEY, visible).catch(() => undefined);
+}
+
+export async function loadPanelPosition(): Promise<PanelPosition | null> {
+  try {
+    const pos = await LFStore.get<PanelPosition | null>(PANEL_POS_KEY, null);
+    if (
+      pos &&
+      typeof pos.left === "number" &&
+      Number.isFinite(pos.left) &&
+      typeof pos.top === "number" &&
+      Number.isFinite(pos.top)
+    ) {
+      return { left: pos.left, top: pos.top };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePanelPosition(pos: PanelPosition): void {
+  void LFStore.set(PANEL_POS_KEY, {
+    left: Math.round(pos.left),
+    top: Math.round(pos.top),
+  }).catch(() => undefined);
 }
 
 function ensureCursorAnchor(x: number, y: number): void {

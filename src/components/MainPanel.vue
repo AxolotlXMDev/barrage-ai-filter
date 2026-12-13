@@ -4,7 +4,14 @@ import { formatCost } from "../core/cost";
 import type { VideoAnalysisRecord } from "../core/types";
 import { canonicalVideoUrl, exportVideoResultsToJson } from "../extension/video-cache";
 import { runOnce, stop } from "../services/engine";
-import { hidePanelHost, seekTo, store, type FilterState } from "../services/state";
+import {
+  hidePanelHost,
+  loadPanelPosition,
+  savePanelPosition,
+  seekTo,
+  store,
+  type FilterState,
+} from "../services/state";
 import DanmakuDetailModal from "./DanmakuDetailModal.vue";
 import RetentionChart from "./RetentionChart.vue";
 import SettingsModal from "./SettingsModal.vue";
@@ -16,14 +23,111 @@ const settingsOpen = ref(false);
 const detailOpen = ref(false);
 const logsExpanded = ref(false);
 
+const panelRef = ref<HTMLElement | null>(null);
+const isDragging = ref(false);
+let cleanupDragListeners: (() => void) | null = null;
+let cleanupResizeListener: (() => void) | null = null;
+
+function getHostEl(): HTMLElement | null {
+  return document.getElementById("lf-spoiler-dm-root") ?? panelRef.value?.parentElement ?? null;
+}
+
+function clampPosition(left: number, top: number, width: number): { left: number; top: number } {
+  const margin = 8;
+  const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+  const maxTop = Math.max(margin, window.innerHeight - 56);
+  return {
+    left: Math.min(Math.max(margin, left), maxLeft),
+    top: Math.min(Math.max(margin, top), maxTop),
+  };
+}
+
+function applyHostPosition(host: HTMLElement, left: number, top: number): void {
+  host.style.right = "auto";
+  host.style.left = `${Math.round(left)}px`;
+  host.style.top = `${Math.round(top)}px`;
+}
+
+function onHeaderPointerDown(e: PointerEvent): void {
+  if (e.button !== 0) return;
+  if ((e.target as HTMLElement | null)?.closest("button, input, select, a")) return;
+  const host = getHostEl();
+  if (!host) return;
+
+  const rect = host.getBoundingClientRect();
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const originLeft = rect.left;
+  const originTop = rect.top;
+  const panelWidth = rect.width || 400;
+
+  e.preventDefault();
+  isDragging.value = true;
+
+  let lastPos = clampPosition(originLeft, originTop, panelWidth);
+
+  const onPointerMove = (ev: PointerEvent) => {
+    lastPos = clampPosition(
+      originLeft + (ev.clientX - startX),
+      originTop + (ev.clientY - startY),
+      panelWidth,
+    );
+    applyHostPosition(host, lastPos.left, lastPos.top);
+  };
+
+  const finishDrag = () => {
+    cleanupDragListeners?.();
+    cleanupDragListeners = null;
+    isDragging.value = false;
+    const finalRect = host.getBoundingClientRect();
+    const finalPos =
+      finalRect.width > 0
+        ? clampPosition(finalRect.left, finalRect.top, finalRect.width)
+        : lastPos;
+    savePanelPosition(finalPos);
+  };
+
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", finishDrag);
+  window.addEventListener("pointercancel", finishDrag);
+  cleanupDragListeners = () => {
+    window.removeEventListener("pointermove", onPointerMove);
+    window.removeEventListener("pointerup", finishDrag);
+    window.removeEventListener("pointercancel", finishDrag);
+  };
+}
+
 onMounted(() => {
   unsubscribe = store.subscribe((next) => {
     state.value = { ...next };
   });
+
+  void loadPanelPosition().then((saved) => {
+    const host = getHostEl();
+    if (!saved || !host) return;
+    const width = host.getBoundingClientRect().width || 400;
+    const clamped = clampPosition(saved.left, saved.top, width);
+    applyHostPosition(host, clamped.left, clamped.top);
+  });
+
+  const onResize = () => {
+    const host = getHostEl();
+    if (!host || !host.style.left) return;
+    const rect = host.getBoundingClientRect();
+    const left = parseFloat(host.style.left);
+    const top = parseFloat(host.style.top);
+    if (!Number.isFinite(left) || !Number.isFinite(top)) return;
+    const clamped = clampPosition(left, top, rect.width || 400);
+    applyHostPosition(host, clamped.left, clamped.top);
+  };
+  window.addEventListener("resize", onResize);
+  cleanupResizeListener = () => window.removeEventListener("resize", onResize);
 });
 
 onUnmounted(() => {
   unsubscribe?.();
+  cleanupDragListeners?.();
+  cleanupResizeListener?.();
 });
 
 const resolved = computed(() => store.getResolvedProfile());
@@ -88,8 +192,12 @@ function exportCurrentResult() {
 </script>
 
 <template>
-  <div class="baf-panel">
-    <header class="panel-header">
+  <div ref="panelRef" class="baf-panel">
+    <header
+      class="panel-header"
+      :class="{ dragging: isDragging }"
+      @pointerdown="onHeaderPointerDown"
+    >
       <div class="brand">
         <span class="dot" :class="state.phase"></span>
         <strong>弹幕 AI 过滤器</strong>
@@ -262,32 +370,38 @@ function exportCurrentResult() {
 
 <style scoped>
 .baf-panel {
-  width: 320px;
+  width: 400px;
+  max-width: calc(100vw - 16px);
   background: #ffffff;
   border: 1px solid #e4e7ec;
   border-radius: 14px;
   box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
-  padding: 12px 14px;
+  padding: 14px 16px;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   color: #1f2329;
-  font-size: 12px;
+  font-size: 14px;
   box-sizing: border-box;
 }
 .panel-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
+  cursor: grab;
+  user-select: none;
+}
+.panel-header.dragging {
+  cursor: grabbing;
 }
 .brand {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 13px;
+  gap: 8px;
+  font-size: 15px;
 }
 .dot {
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: #94a3b8;
 }
@@ -310,8 +424,8 @@ function exportCurrentResult() {
   background: #f8fafc;
   color: #475569;
   border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 11px;
+  padding: 3px 10px;
+  font-size: 12.5px;
   cursor: pointer;
 }
 .mode-pill.auto {
@@ -324,9 +438,9 @@ function exportCurrentResult() {
   border: none;
   background: transparent;
   color: #5b6472;
-  font-size: 14px;
-  width: 24px;
-  height: 24px;
+  font-size: 16px;
+  width: 28px;
+  height: 28px;
   border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
@@ -340,15 +454,15 @@ function exportCurrentResult() {
 .profile-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 10px;
-  padding: 6px 8px;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 7px 10px;
   background: #f8fafc;
   border: 1px solid #ebeef3;
   border-radius: 8px;
 }
 .profile-label {
-  font-size: 11px;
+  font-size: 13px;
   color: #64748b;
   flex-shrink: 0;
 }
@@ -357,13 +471,13 @@ function exportCurrentResult() {
   min-width: 0;
   border: 1px solid #d9dee6;
   border-radius: 5px;
-  padding: 2px 6px;
-  font-size: 11px;
+  padding: 4px 8px;
+  font-size: 13px;
   background: #fff;
   color: #1f2329;
 }
 .config-tags {
-  font-size: 10px;
+  font-size: 12px;
   color: #64748b;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -375,8 +489,8 @@ function exportCurrentResult() {
   margin-bottom: 10px;
 }
 .video-cover {
-  width: 56px;
-  height: 36px;
+  width: 68px;
+  height: 42px;
   border-radius: 6px;
   object-fit: cover;
   background: #f1f5f9;
@@ -387,14 +501,15 @@ function exportCurrentResult() {
   min-width: 0;
 }
 .video-title {
+  font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-bottom: 2px;
+  margin-bottom: 3px;
 }
 .video-sub {
-  font-size: 11px;
+  font-size: 12.5px;
   color: #64748b;
   white-space: nowrap;
   overflow: hidden;
@@ -402,34 +517,34 @@ function exportCurrentResult() {
 }
 .error-box {
   margin-bottom: 10px;
-  padding: 7px 10px;
+  padding: 8px 11px;
   border-radius: 8px;
   background: #fef2f2;
   color: #dc2626;
-  font-size: 11px;
+  font-size: 13px;
   word-break: break-word;
 }
 .stats-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  margin-bottom: 10px;
+  gap: 8px;
+  margin-bottom: 12px;
 }
 .stat-cell {
   background: #f8fafc;
   border: 1px solid #ebeef3;
   border-radius: 7px;
-  padding: 5px 8px;
+  padding: 7px 10px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
 .stat-label {
-  font-size: 10px;
+  font-size: 12px;
   color: #8a919f;
 }
 .stat-val {
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 600;
   color: #1f2329;
   font-variant-numeric: tabular-nums;
@@ -453,22 +568,22 @@ function exportCurrentResult() {
   transition: width 0.2s ease;
 }
 .progress-text {
-  font-size: 10px;
+  font-size: 12px;
   color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 .action-row {
   display: flex;
-  gap: 6px;
-  margin-bottom: 8px;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 .btn {
-  padding: 7px 10px;
+  padding: 8px 12px;
   border: 1px solid #d9dee6;
   background: #ffffff;
   color: #1f2329;
   border-radius: 8px;
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
 }
@@ -502,21 +617,21 @@ function exportCurrentResult() {
   border: none;
   background: transparent;
   padding: 2px 0;
-  font-size: 11px;
+  font-size: 12.5px;
   color: #64748b;
   cursor: pointer;
 }
 .logs-box {
   margin-top: 6px;
-  max-height: 110px;
+  max-height: 140px;
   overflow-y: auto;
   background: #0f172a;
   color: #e2e8f0;
   border-radius: 8px;
-  padding: 6px 8px;
+  padding: 8px 10px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10.5px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.5;
 }
 .log-empty {
   color: #94a3b8;
