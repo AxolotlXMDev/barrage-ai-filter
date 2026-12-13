@@ -18,8 +18,15 @@ import type {
 import { fetchViewDanmakuCount, formatCount, segUrl } from "./bilibili";
 
 const SETTINGS_KEY = "barrageAiFilterSettings_v2";
+const VIDEO_PROFILES_KEY = "barrageVideoProfiles_v2";
+const MAX_VIDEO_PROFILES = 500;
 const PANEL_VISIBLE_KEY = "barragePanelVisible_v2";
 const PANEL_POS_KEY = "barragePanelPos_v2";
+
+type VideoProfileEntry = {
+  profileId: string;
+  updatedAt: number;
+};
 
 export type PanelPosition = { left: number; top: number };
 
@@ -42,6 +49,7 @@ export type FilterState = {
   resumeOnDone: boolean;
   profiles: ProfileConfig[];
   activeProfileId: string;
+  globalProfileId: string;
   analysisItems: DanmakuDecisionItem[];
   filteredDm: FilteredDm[];
   stats: AnalysisStats;
@@ -71,6 +79,7 @@ function defaultState(): FilterState {
     resumeOnDone: true,
     profiles: [def],
     activeProfileId: DEFAULT_PROFILE_ID,
+    globalProfileId: DEFAULT_PROFILE_ID,
     analysisItems: [],
     filteredDm: [],
     stats: emptyStats("USD"),
@@ -91,6 +100,7 @@ class StateStore {
   private state: FilterState = defaultState();
   private listeners = new Set<(s: FilterState) => void>();
   private decisionMap = new Map<string, DanmakuDecisionItem>();
+  private globalProfileId: string = DEFAULT_PROFILE_ID;
 
   get(): FilterState {
     return this.state;
@@ -200,6 +210,7 @@ class StateStore {
       resumeOnDone: this.state.resumeOnDone,
       profiles: this.state.profiles,
       activeProfileId: this.state.activeProfileId,
+      globalProfileId: this.state.globalProfileId,
     };
     this.emit();
   }
@@ -212,29 +223,101 @@ class StateStore {
       resumeOnDone: this.state.resumeOnDone,
       profiles: this.state.profiles,
       activeProfileId: this.state.activeProfileId,
+      globalProfileId: this.state.globalProfileId,
     };
     this.emit();
   }
 
-  async saveSettings(next?: Partial<GlobalSettings>): Promise<void> {
+  async rememberVideoProfile(cid: number, profileId: string): Promise<void> {
+    if (!Number.isSafeInteger(cid) || cid <= 0) return;
+    try {
+      const raw = await LFStore.get<Record<string, VideoProfileEntry>>(VIDEO_PROFILES_KEY, {});
+      const map: Record<string, VideoProfileEntry> =
+        raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
+      map[String(cid)] = { profileId, updatedAt: Date.now() };
+      const keys = Object.keys(map);
+      if (keys.length > MAX_VIDEO_PROFILES) {
+        keys.sort((a, b) => (map[a]?.updatedAt ?? 0) - (map[b]?.updatedAt ?? 0));
+        for (const k of keys.slice(0, keys.length - MAX_VIDEO_PROFILES)) {
+          delete map[k];
+        }
+      }
+      await LFStore.set(VIDEO_PROFILES_KEY, map);
+    } catch {
+      // 环境不支持存储时静默
+    }
+  }
+
+  async getRememberedVideoProfile(cid: number): Promise<string | null> {
+    if (!Number.isSafeInteger(cid) || cid <= 0) return null;
+    try {
+      const raw = await LFStore.get<Record<string, VideoProfileEntry>>(VIDEO_PROFILES_KEY, {});
+      const entry = raw && typeof raw === "object" ? raw[String(cid)] : undefined;
+      return entry && typeof entry.profileId === "string" && entry.profileId
+        ? entry.profileId
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async applyVideoProfile(cid: number): Promise<boolean> {
+    const savedId = await this.getRememberedVideoProfile(cid);
+    const hasSaved = !!savedId && this.state.profiles.some((p) => p.id === savedId);
+    if (hasSaved && savedId) {
+      if (this.state.activeProfileId !== savedId) {
+        this.patch({ activeProfileId: savedId });
+      }
+      return true;
+    }
+    const fallbackId = this.state.profiles.some((p) => p.id === this.globalProfileId)
+      ? this.globalProfileId
+      : DEFAULT_PROFILE_ID;
+    if (this.state.activeProfileId !== fallbackId) {
+      this.patch({ activeProfileId: fallbackId });
+    }
+    return false;
+  }
+
+  async saveSettings(
+    next?: Partial<GlobalSettings> & { globalProfileId?: string },
+  ): Promise<void> {
+    const prevActiveId = this.state.activeProfileId;
     if (next) {
       const profiles = next.profiles
         ? ensureProfilesValid(next.profiles)
         : this.state.profiles;
+      if (next.globalProfileId !== undefined) {
+        this.globalProfileId = profiles.some((p) => p.id === next.globalProfileId)
+          ? next.globalProfileId
+          : DEFAULT_PROFILE_ID;
+      } else if (!profiles.some((p) => p.id === this.globalProfileId)) {
+        this.globalProfileId = DEFAULT_PROFILE_ID;
+      }
       const candidateId = next.activeProfileId ?? this.state.activeProfileId;
       const activeProfileId = profiles.some((p) => p.id === candidateId)
         ? candidateId
         : DEFAULT_PROFILE_ID;
+
+      if (next.activeProfileId !== undefined) {
+        if (this.state.cid === null && next.globalProfileId === undefined) {
+          this.globalProfileId = activeProfileId;
+        } else if (this.state.cid !== null && activeProfileId !== prevActiveId) {
+          await this.rememberVideoProfile(this.state.cid, activeProfileId);
+        }
+      }
+
       this.patch({
         ...(next.mode ? { mode: next.mode } : {}),
         ...(next.resumeOnDone !== undefined ? { resumeOnDone: next.resumeOnDone } : {}),
         profiles,
         activeProfileId,
+        globalProfileId: this.globalProfileId,
       });
     }
     try {
       const payload: GlobalSettings = {
-        activeProfileId: this.state.activeProfileId,
+        activeProfileId: this.globalProfileId,
         mode: this.state.mode,
         resumeOnDone: this.state.resumeOnDone,
         profiles: this.state.profiles,
@@ -250,7 +333,17 @@ class StateStore {
   }
 
   async setActiveProfile(profileId: string): Promise<void> {
-    await this.saveSettings({ activeProfileId: profileId });
+    const validId = this.state.profiles.some((p) => p.id === profileId)
+      ? profileId
+      : DEFAULT_PROFILE_ID;
+    if (this.state.cid !== null) {
+      this.patch({ activeProfileId: validId });
+      await this.rememberVideoProfile(this.state.cid, validId);
+      return;
+    }
+    this.globalProfileId = validId;
+    this.patch({ activeProfileId: validId, globalProfileId: validId });
+    await this.saveSettings();
   }
 
   async loadSettings(): Promise<GlobalSettings | null> {
@@ -264,7 +357,14 @@ class StateStore {
         const mode: Mode = saved.mode === "auto" ? "auto" : "manual";
         const resumeOnDone =
           typeof saved.resumeOnDone === "boolean" ? saved.resumeOnDone : true;
-        this.patch({ profiles, activeProfileId, mode, resumeOnDone });
+        this.globalProfileId = activeProfileId;
+        this.patch({
+          profiles,
+          activeProfileId,
+          globalProfileId: activeProfileId,
+          mode,
+          resumeOnDone,
+        });
         return { activeProfileId, mode, resumeOnDone, profiles };
       }
     } catch {

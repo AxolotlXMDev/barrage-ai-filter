@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { formatDuration, isItemHidden } from "../core/chart";
+import { computed, nextTick, ref, watch } from "vue";
+import {
+  dedupeDanmakuItems,
+  formatDuration,
+  isItemHidden,
+  type DedupedDanmakuItem,
+} from "../core/chart";
 import type { DanmakuDecisionItem } from "../core/types";
+import { readPlaybackTime } from "../services/state";
 
 const props = defineProps<{
   open: boolean;
@@ -22,9 +28,20 @@ const filterTab = ref<FilterTab>("all");
 const sortOrder = ref<SortOrder>("time-asc");
 const searchQuery = ref("");
 
+const ROW_HEIGHT = 36;
+const OVERSCAN = 10;
+const listBodyRef = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(400);
+const currentTimeSec = ref<number | null>(null);
+const highlightedIndex = ref<number | null>(null);
+let skipResetScroll = false;
+
+const dedupedItems = computed<DedupedDanmakuItem[]>(() => dedupeDanmakuItems(props.items));
+
 const filteredItems = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  const list = props.items.filter((item) => {
+  const list = dedupedItems.value.filter((item) => {
     if (q && !item.text.toLowerCase().includes(q)) return false;
     if (filterTab.value === "hidden") {
       return isItemHidden(item, props.threshold, props.interceptEnabled);
@@ -42,6 +59,95 @@ const filteredItems = computed(() => {
     const pb = b.probability ?? (b.source === "rule-hide" ? 1 : -1);
     return sortOrder.value === "prob-desc" ? pb - pa || a.time - b.time : pa - pb || a.time - b.time;
   });
+});
+
+const totalHeight = computed(() => filteredItems.value.length * ROW_HEIGHT);
+const startIndex = computed(() =>
+  Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - OVERSCAN),
+);
+const endIndex = computed(() =>
+  Math.min(
+    filteredItems.value.length,
+    Math.ceil((scrollTop.value + viewportHeight.value) / ROW_HEIGHT) + OVERSCAN,
+  ),
+);
+const visibleItems = computed(() =>
+  filteredItems.value.slice(startIndex.value, endIndex.value),
+);
+const offsetY = computed(() => startIndex.value * ROW_HEIGHT);
+
+function onListScroll(e: Event) {
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el) return;
+  scrollTop.value = el.scrollTop;
+  if (el.clientHeight > 0) viewportHeight.value = el.clientHeight;
+}
+
+function findNearestIndex(list: DedupedDanmakuItem[], targetSec: number): number {
+  if (!list.length) return -1;
+  if (sortOrder.value === "time-asc") {
+    const idx = list.findIndex((item) => item.time >= targetSec);
+    return idx === -1 ? list.length - 1 : idx;
+  }
+  if (sortOrder.value === "time-desc") {
+    const idx = list.findIndex((item) => item.time <= targetSec);
+    return idx === -1 ? list.length - 1 : idx;
+  }
+  let bestIdx = 0;
+  let bestDiff = Math.abs(list[0].time - targetSec);
+  for (let i = 1; i < list.length; i++) {
+    const diff = Math.abs(list[i].time - targetSec);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+async function scrollToCurrentTime() {
+  try {
+    const { currentTime } = await readPlaybackTime();
+    currentTimeSec.value = currentTime;
+  } catch {
+    currentTimeSec.value = currentTimeSec.value ?? 0;
+  }
+  await nextTick();
+  const el = listBodyRef.value;
+  if (!el) return;
+  const vh = el.clientHeight || 400;
+  viewportHeight.value = vh;
+  const idx = findNearestIndex(filteredItems.value, currentTimeSec.value ?? 0);
+  if (idx < 0) {
+    highlightedIndex.value = null;
+    el.scrollTop = 0;
+    scrollTop.value = 0;
+    return;
+  }
+  highlightedIndex.value = idx;
+  const targetTop = Math.max(0, idx * ROW_HEIGHT - vh / 3);
+  el.scrollTop = targetTop;
+  scrollTop.value = el.scrollTop;
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) return;
+    skipResetScroll = true;
+    void scrollToCurrentTime().finally(() => {
+      skipResetScroll = false;
+    });
+  },
+);
+
+watch([filterTab, searchQuery, sortOrder], () => {
+  if (skipResetScroll) return;
+  highlightedIndex.value = null;
+  if (listBodyRef.value) {
+    listBodyRef.value.scrollTop = 0;
+  }
+  scrollTop.value = 0;
 });
 
 function badgeLabel(item: DanmakuDecisionItem): string {
@@ -65,7 +171,7 @@ function badgeClass(item: DanmakuDecisionItem): string {
   <div v-if="open" class="baf-modal-backdrop" @click.self="emit('close')">
     <div class="baf-detail-modal" role="dialog" aria-label="弹幕决策明细">
       <header class="modal-header">
-        <h3>弹幕决策明细（{{ filteredItems.length }} / {{ items.length }}）</h3>
+        <h3>弹幕决策明细（{{ filteredItems.length }} / {{ dedupedItems.length }}）</h3>
         <button class="icon-btn" @click="emit('close')" aria-label="关闭">✕</button>
       </header>
 
@@ -90,24 +196,42 @@ function badgeClass(item: DanmakuDecisionItem): string {
             <option value="prob-desc">风险从高到低</option>
             <option value="prob-asc">风险从低到高</option>
           </select>
+          <button
+            type="button"
+            class="locate-btn"
+            @click="scrollToCurrentTime"
+            title="滚动到当前播放时间"
+          >
+            定位当前
+          </button>
         </div>
       </div>
 
-      <div class="list-body">
+      <div ref="listBodyRef" class="list-body" @scroll="onListScroll">
         <div v-if="!filteredItems.length" class="empty-tip">暂无符合条件的弹幕</div>
         <div
-          v-for="(item, idx) in filteredItems.slice(0, 500)"
-          :key="`${idx}-${item.time}-${item.text}`"
-          class="dm-row"
+          v-else
+          class="virtual-spacer"
+          :style="{ height: `${totalHeight}px`, position: 'relative' }"
         >
-          <button class="time-link" @click="emit('seek', item.time)" title="跳转到此时间">
-            {{ formatDuration(item.time) }}
-          </button>
-          <span class="dm-text">{{ item.text }}</span>
-          <span class="badge" :class="badgeClass(item)">{{ badgeLabel(item) }}</span>
-        </div>
-        <div v-if="filteredItems.length > 500" class="more-tip">
-          仅展示前 500 条，请使用搜索或筛选缩小范围
+          <div
+            class="virtual-window"
+            :style="{ transform: `translateY(${offsetY}px)` }"
+          >
+            <div
+              v-for="(item, localIdx) in visibleItems"
+              :key="`${startIndex + localIdx}-${item.time}-${item.text}`"
+              class="dm-row"
+              :class="{ 'is-current': highlightedIndex === startIndex + localIdx }"
+            >
+              <button class="time-link" @click="emit('seek', item.time)" title="跳转到此时间">
+                {{ formatDuration(item.time) }}
+              </button>
+              <span class="dm-text" :title="item.text">{{ item.text }}</span>
+              <span v-if="item.count > 1" class="dup-count">×{{ item.count }}</span>
+              <span class="badge" :class="badgeClass(item)">{{ badgeLabel(item) }}</span>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -206,13 +330,27 @@ function badgeClass(item: DanmakuDecisionItem): string {
   font-size: 12px;
   background: #fff;
 }
+.locate-btn {
+  padding: 6px 10px;
+  border: 1px solid #d9dee6;
+  border-radius: 6px;
+  font-size: 12px;
+  background: #f8fafc;
+  color: #00a1d6;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.locate-btn:hover {
+  background: #e6f6fc;
+  border-color: #99daf0;
+}
 .list-body {
   flex: 1;
+  min-height: 220px;
   overflow-y: auto;
   padding: 8px 18px 16px;
 }
-.empty-tip,
-.more-tip {
+.empty-tip {
   text-align: center;
   padding: 24px 0;
   color: #8a919f;
@@ -222,9 +360,16 @@ function badgeClass(item: DanmakuDecisionItem): string {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 0;
+  height: 36px;
+  box-sizing: border-box;
+  padding: 0 6px;
   border-bottom: 1px solid #f4f6f8;
   font-size: 12px;
+}
+.dm-row.is-current {
+  background: #f0f9ff;
+  border-left: 3px solid #00a1d6;
+  padding-left: 5px;
 }
 .time-link {
   border: none;
@@ -242,8 +387,17 @@ function badgeClass(item: DanmakuDecisionItem): string {
 }
 .dm-text {
   flex: 1;
-  word-break: break-word;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: #1f2329;
+}
+.dup-count {
+  font-size: 11px;
+  color: #8a919f;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 .badge {
   font-size: 11px;

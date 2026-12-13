@@ -45,6 +45,7 @@ const activeTab = ref<SettingsTab>("profiles");
 const draftProfiles = ref<ProfileConfig[]>([]);
 const selectedId = ref<string>(DEFAULT_PROFILE_ID);
 const activeProfileId = ref<string>(DEFAULT_PROFILE_ID);
+const globalProfileId = ref<string>(DEFAULT_PROFILE_ID);
 const resumeOnDone = ref(true);
 const showApiKey = ref(false);
 const includeApiKeyOnExport = ref(false);
@@ -71,6 +72,7 @@ watch(
     const s = store.get();
     draftProfiles.value = cloneProfiles(s.profiles);
     activeProfileId.value = s.activeProfileId;
+    globalProfileId.value = s.globalProfileId;
     selectedId.value = s.activeProfileId;
     resumeOnDone.value = s.resumeOnDone;
     statusMsg.value = null;
@@ -134,6 +136,9 @@ function deleteSelected() {
   draftProfiles.value = draftProfiles.value.filter((p) => p.id !== id);
   if (activeProfileId.value === id) {
     activeProfileId.value = DEFAULT_PROFILE_ID;
+  }
+  if (globalProfileId.value === id) {
+    globalProfileId.value = DEFAULT_PROFILE_ID;
   }
   selectedId.value = DEFAULT_PROFILE_ID;
 }
@@ -274,6 +279,7 @@ async function saveAndClose() {
   await store.saveSettings({
     profiles: draftProfiles.value,
     activeProfileId: activeProfileId.value,
+    globalProfileId: globalProfileId.value,
     resumeOnDone: resumeOnDone.value,
   });
   emit("close");
@@ -431,9 +437,15 @@ async function clearAllCaches() {
               "
             >
               <span class="p-name">{{ p.name }}</span>
-              <span v-if="p.id === activeProfileId" class="p-badge">使用中</span>
-              <span v-else-if="p.id === DEFAULT_PROFILE_ID" class="p-badge muted">
-                默认
+              <span class="p-badges">
+                <span v-if="p.id === activeProfileId" class="p-badge">使用中</span>
+                <span v-if="p.id === globalProfileId" class="p-badge default-new">新视频默认</span>
+                <span
+                  v-else-if="p.id === DEFAULT_PROFILE_ID && p.id !== activeProfileId"
+                  class="p-badge muted"
+                >
+                  兜底
+                </span>
               </span>
             </li>
           </ul>
@@ -473,6 +485,13 @@ async function clearAllCaches() {
                 @click="activeProfileId = selectedProfile.id"
               >
                 设为当前使用
+              </button>
+              <button
+                v-if="selectedProfile.id !== globalProfileId"
+                class="btn-sm"
+                @click="globalProfileId = selectedProfile.id"
+              >
+                设为新视频默认
               </button>
               <button
                 v-if="isSelectedDefault"
@@ -1122,6 +1141,12 @@ async function clearAllCaches() {
   white-space: nowrap;
   font-weight: 500;
 }
+.p-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
 .p-badge {
   font-size: 10px;
   padding: 1px 6px;
@@ -1129,6 +1154,10 @@ async function clearAllCaches() {
   background: #00a1d6;
   color: #fff;
   flex-shrink: 0;
+}
+.p-badge.default-new {
+  background: #ecfdf5;
+  color: #059669;
 }
 .p-badge.muted {
   background: #e5e7eb;

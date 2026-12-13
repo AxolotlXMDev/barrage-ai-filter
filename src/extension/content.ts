@@ -60,6 +60,7 @@ function refreshVideoInfo(
           danmakuCount: info.danmakuCount || "",
           duration: info.duration || 0,
         });
+        await store.applyVideoProfile(info.cid);
         await restoreLastVideo();
         if (cleanVideoKey(location.href) !== expectedKey) {
           resolve(false);

@@ -128,7 +128,7 @@ globalThis.LFHttp = {
 await import("../src/extension/background.ts");
 const { clearVideoCache, getVideoCache } = await import("../src/extension/video-cache.ts");
 const { store } = await import("../src/services/state.ts");
-const { analyzeEpisode, stop } = await import("../src/services/engine.ts");
+const { analyzeEpisode, selectDynamicWindowTargets, stop } = await import("../src/services/engine.ts");
 
 test("engine runs rules + AI, shares cache across profiles, and supports force overwrite", async () => {
   await clearVideoCache();
@@ -212,4 +212,95 @@ test("engine dynamic window mode only decides items within window initially", as
   assert.equal(store.get().analysisComplete, false);
 
   stop(false);
+});
+
+test("selectDynamicWindowTargets waits until lead window and batches full window ahead", () => {
+  const items = [
+    { text: "a", time: 5, source: "ai", probability: 0.1 },
+    { text: "b", time: 29, source: "ai", probability: 0.1 },
+    { text: "c", time: 31, source: "pending" },
+    { text: "d", time: 60, source: "pending" },
+    { text: "e", time: 65, source: "pending" },
+    { text: "f", time: 90, source: "pending" },
+  ];
+
+  // 0s, 10s, 27s: next pending at 31s is outside 3s lead -> null (no request)
+  assert.equal(selectDynamicWindowTargets(items, 0, 30), null);
+  assert.equal(selectDynamicWindowTargets(items, 10, 30), null);
+  assert.equal(selectDynamicWindowTargets(items, 27, 30), null);
+
+  // 28s: 31s enters 3s lead -> fetch [26, 31 + 30 = 61]
+  const win1 = selectDynamicWindowTargets(items, 28, 30);
+  assert.ok(win1);
+  assert.equal(win1.winStart, 26);
+  assert.equal(win1.winEnd, 61);
+  assert.deepEqual(
+    win1.targetInputs.map((x) => x.text),
+    ["c", "d"],
+  );
+
+  // Seeking forward to 90s picks up [88, 120]
+  const winSeek = selectDynamicWindowTargets(items, 90, 30);
+  assert.ok(winSeek);
+  assert.equal(winSeek.winStart, 88);
+  assert.equal(winSeek.winEnd, 120);
+  assert.deepEqual(
+    winSeek.targetInputs.map((x) => x.text),
+    ["f"],
+  );
+
+  // Seeking backward to already-decided range -> null
+  assert.equal(selectDynamicWindowTargets(items, 12, 30), null);
+});
+
+test("per-video profile selection persists per cid and falls back to default", async () => {
+  const def = createDefaultProfile();
+  const p2 = createEmptyProfile("p2", "Second");
+  await store.saveSettings({ profiles: [def, p2], activeProfileId: "default", mode: "manual" });
+  store.resetForUrlChange();
+  await store.saveSettings({ activeProfileId: "default" });
+
+  // 打开视频 1001 并切换配置为 p2
+  store.patch({ cid: 1001 });
+  await store.applyVideoProfile(1001);
+  assert.equal(store.get().activeProfileId, "default");
+  await store.setActiveProfile("p2");
+  assert.equal(store.get().activeProfileId, "p2");
+
+  // 切换到未配置过的新视频 2002 -> 使用全局默认 default
+  store.resetForUrlChange();
+  store.patch({ cid: 2002 });
+  assert.equal(await store.applyVideoProfile(2002), false);
+  assert.equal(store.get().activeProfileId, "default");
+
+  // 重新打开视频 1001 -> 恢复上次选择的 p2
+  store.resetForUrlChange();
+  store.patch({ cid: 1001 });
+  assert.equal(await store.applyVideoProfile(1001), true);
+  assert.equal(store.get().activeProfileId, "p2");
+
+  // 在视频 1001 上将新视频默认设为 p2 后再切回 default，不影响新视频默认 p2
+  await store.saveSettings({ profiles: [def, p2], globalProfileId: "p2" });
+  assert.equal(store.get().globalProfileId, "p2");
+  await store.setActiveProfile("default");
+  assert.equal(store.get().activeProfileId, "default");
+  assert.equal(store.get().globalProfileId, "p2");
+
+  // 打开未记忆的新视频 3003 -> 使用新视频默认 p2
+  store.resetForUrlChange();
+  store.patch({ cid: 3003 });
+  assert.equal(await store.applyVideoProfile(3003), false);
+  assert.equal(store.get().activeProfileId, "p2");
+
+  // 重载设置后依然保留 globalProfileId === p2
+  const loaded = await store.loadSettings();
+  assert.equal(loaded?.activeProfileId, "p2");
+  assert.equal(store.get().globalProfileId, "p2");
+
+  // 若 p2 被删除，已记忆 p2 的视频回退到全局默认 default
+  store.patch({ cid: 4004 });
+  await store.setActiveProfile("p2");
+  await store.saveSettings({ profiles: [def] });
+  assert.equal(await store.applyVideoProfile(4004), false);
+  assert.equal(store.get().activeProfileId, "default");
 });

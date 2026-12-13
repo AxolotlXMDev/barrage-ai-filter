@@ -87,3 +87,71 @@ export function formatDuration(seconds: number): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
+
+export type DedupedDanmakuItem = DanmakuDecisionItem & {
+  count: number;
+};
+
+export function dedupeDanmakuItems(items: DanmakuDecisionItem[]): DedupedDanmakuItem[] {
+  const map = new Map<string, DedupedDanmakuItem>();
+  for (const item of items) {
+    const key = item.text.trim();
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, { ...item, count: 1 });
+    } else {
+      existing.count++;
+      if (item.time < existing.time) {
+        existing.time = item.time;
+      }
+      if (existing.source === "pending" && item.source !== "pending") {
+        existing.source = item.source;
+        existing.probability = item.probability;
+      }
+    }
+  }
+  return Array.from(map.values());
+}
+
+export type ThresholdBin = {
+  index: number;
+  start: number;
+  end: number;
+  center: number;
+  count: number;
+  percent: number;
+};
+
+export function buildThresholdDistribution(
+  items: DanmakuDecisionItem[],
+  binCount = 10,
+): ThresholdBin[] {
+  const safeBins = Math.max(1, Math.floor(binCount));
+  const bins: ThresholdBin[] = Array.from({ length: safeBins }, (_, index) => ({
+    index,
+    start: Number((index / safeBins).toFixed(2)),
+    end: Number(((index + 1) / safeBins).toFixed(2)),
+    center: Number(((index + 0.5) / safeBins).toFixed(3)),
+    count: 0,
+    percent: 0,
+  }));
+
+  let aiTotal = 0;
+  for (const item of items) {
+    if (item.source !== "ai" || typeof item.probability !== "number" || !Number.isFinite(item.probability)) {
+      continue;
+    }
+    const prob = Math.min(1, Math.max(0, item.probability));
+    const idx = Math.min(safeBins - 1, Math.max(0, Math.floor(prob * safeBins)));
+    bins[idx].count++;
+    aiTotal++;
+  }
+
+  if (aiTotal > 0) {
+    for (const bin of bins) {
+      bin.percent = (bin.count / aiTotal) * 100;
+    }
+  }
+
+  return bins;
+}

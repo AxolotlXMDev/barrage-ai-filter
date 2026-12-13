@@ -112,6 +112,53 @@ function mergeStats(
   };
 }
 
+export const DYNAMIC_WINDOW_LEAD_SECONDS = 3;
+
+export function selectDynamicWindowTargets(
+  items: DanmakuDecisionItem[],
+  currentTime: number,
+  windowSeconds: number,
+  leadSeconds?: number,
+): {
+  winStart: number;
+  winEnd: number;
+  targetIndices: number[];
+  targetInputs: { text: string; time: number }[];
+} | null {
+  const effectiveLead =
+    leadSeconds ?? Math.min(DYNAMIC_WINDOW_LEAD_SECONDS, Math.max(0.5, windowSeconds / 2));
+  const lookaheadStart = Math.max(0, currentTime - 2);
+  const lookaheadEnd = currentTime + effectiveLead;
+
+  let earliestPendingTime = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.source === "pending" && item.time >= lookaheadStart && item.time <= lookaheadEnd) {
+      if (item.time < earliestPendingTime) {
+        earliestPendingTime = item.time;
+      }
+    }
+  }
+
+  if (!Number.isFinite(earliestPendingTime)) return null;
+
+  const winStart = lookaheadStart;
+  const winEnd = Math.max(currentTime, earliestPendingTime) + windowSeconds;
+
+  const targetIndices: number[] = [];
+  const targetInputs: { text: string; time: number }[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.source === "pending" && item.time >= winStart && item.time <= winEnd) {
+      targetIndices.push(i);
+      targetInputs.push({ text: item.text, time: item.time });
+    }
+  }
+
+  if (targetInputs.length === 0) return null;
+  return { winStart, winEnd, targetIndices, targetInputs };
+}
+
 function startDynamicWindowScheduler(opts: {
   runId: number;
   cid: number;
@@ -130,14 +177,17 @@ function startDynamicWindowScheduler(opts: {
     hasApiBatch: boolean;
   };
   initialDecisions: Map<string, DecisionEntry>;
+  immediate?: boolean;
 }): void {
   clearWindowTimer();
   let busy = false;
+  let retryAfter = 0;
   let acc = { ...opts.initialAcc };
   const decisions = new Map<string, DecisionEntry>(opts.initialDecisions);
 
   const runWindowPass = async (): Promise<void> => {
     if (busy || opts.signal.aborted || opts.runId !== currentRunId) return;
+    if (Date.now() < retryAfter) return;
     const currentItems = store.get().analysisItems;
     const hasPending = currentItems.some((item) => item.source === "pending");
     if (!hasPending) {
@@ -148,19 +198,13 @@ function startDynamicWindowScheduler(opts: {
     try {
       const { currentTime, duration } = await readPlaybackTime();
       if (opts.signal.aborted || opts.runId !== currentRunId) return;
-      const winStart = Math.max(0, currentTime - 2);
-      const winEnd = currentTime + opts.profile.dynamicWindowSeconds;
-
-      const targetIndices: number[] = [];
-      const targetInputs: { text: string; time: number }[] = [];
-      for (let i = 0; i < currentItems.length; i++) {
-        const item = currentItems[i];
-        if (item.source === "pending" && item.time >= winStart && item.time <= winEnd) {
-          targetIndices.push(i);
-          targetInputs.push({ text: item.text, time: item.time });
-        }
-      }
-      if (targetInputs.length === 0) return;
+      const selection = selectDynamicWindowTargets(
+        currentItems,
+        currentTime,
+        opts.profile.dynamicWindowSeconds,
+      );
+      if (!selection) return;
+      const { winStart, winEnd, targetIndices, targetInputs } = selection;
 
       const defaultRules = store.getDefaultProfile().rules;
       const result = await classifyDanmakuBatch(targetInputs, opts.profile, defaultRules, {
@@ -243,6 +287,7 @@ function startDynamicWindowScheduler(opts: {
       }
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
+      retryAfter = Date.now() + 5000;
       if (opts.runId === currentRunId) {
         store.pushLog(
           `动态窗口决策出错：${error instanceof Error ? error.message : String(error)}`,
@@ -253,6 +298,9 @@ function startDynamicWindowScheduler(opts: {
     }
   };
 
+  if (opts.immediate) {
+    void runWindowPass();
+  }
   windowTimer = setInterval(() => {
     void runWindowPass();
   }, 1000);
@@ -275,6 +323,15 @@ export async function restoreLastVideo(): Promise<boolean> {
       videoNavigationKey(location.href) !== videoNavigationKey(url)
     ) {
       return false;
+    }
+    const remembered = await store.getRememberedVideoProfile(cid);
+    if (
+      !remembered &&
+      cached.profileId &&
+      store.get().profiles.some((p) => p.id === cached.profileId)
+    ) {
+      store.patch({ activeProfileId: cached.profileId });
+      void store.rememberVideoProfile(cid, cached.profileId);
     }
     applyRecordToStore(cached);
     store.pushLog(
@@ -313,6 +370,7 @@ export async function restoreLastVideo(): Promise<boolean> {
           hasApiBatch: cached.stats.requestCount > 0,
         },
         initialDecisions,
+        immediate: true,
       });
     }
     return true;
@@ -351,6 +409,7 @@ export async function analyzeEpisode(
     guard();
     if (!info?.cid) throw new Error("无法读取当前视频 cid");
     const { cid, aid, title, cover, danmakuCount, duration } = info;
+    void store.rememberVideoProfile(cid, resolvedProfile.id);
     store.resetForEpisode(cid, aid, title, cover, danmakuCount, duration);
     store.patch({ mode, phase: "analyzing" });
     store.pushLog(
