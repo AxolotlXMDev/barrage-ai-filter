@@ -91,6 +91,7 @@ const httpAdapter = {
 
 function inferMainWorldOperation(args: unknown[]): MainWorldOperation {
   if (args.length === 0) return "read-episode-info";
+  if (args[0] === "__playback_time__") return "read-playback-time";
   if (typeof args[0] === "string") return "control-playback";
   return "seek";
 }
@@ -102,7 +103,7 @@ function dispose(): void {
     try {
       callback();
     } catch (error) {
-      console.error("[剧透弹幕AI过滤器] 清理失败", error);
+      console.error("[弹幕 AI 过滤器] 清理失败", error);
     }
   }
   for (const node of trackedNodes) {

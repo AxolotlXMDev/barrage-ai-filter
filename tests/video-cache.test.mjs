@@ -1,83 +1,90 @@
-import test from 'node:test';
-import assert from 'node:assert/strict';
-import { indexedDB } from 'fake-indexeddb';
-import { canonicalVideoUrl, videoNavigationKey, readVideoCache, writeVideoCache, clearVideoCache, hasVideoCache, VIDEO_CACHE_POLICY, getVideoCachePolicy } from '../src/extension/video-cache.ts';
+import "fake-indexeddb/auto";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { emptyStats } from "../src/core/cost.ts";
+import {
+  exportVideoResultsToJson,
+  parseImportedVideoResults,
+  validVideoRecord,
+} from "../src/extension/video-cache.ts";
 
-globalThis.indexedDB = indexedDB;
-const databaseName = 'spoiler-barrage-ai-filter';
-const oldDatabase = await new Promise((resolve, reject) => {
-  const request = indexedDB.open(databaseName, 3);
-  request.onupgradeneeded = () => {
-    for (const name of ['jev-probability-cache', 'global-text-hash-cache', 'video-analysis-cache']) {
-      request.result.createObjectStore(name);
-    }
-  };
-  request.onsuccess = () => resolve(request.result);
-  request.onerror = () => reject(request.error);
-});
-oldDatabase.close();
-let listener;
+let listener = null;
 globalThis.chrome = {
-  storage: { local: { remove: async () => {} } },
   runtime: {
-    onMessage: { addListener: fn => { listener = fn; } },
-    sendMessage: message => new Promise(resolve => listener(message, {}, resolve)),
+    onMessage: {
+      addListener(fn) {
+        listener = fn;
+      },
+    },
+    async sendMessage(msg) {
+      return new Promise((resolve) => {
+        listener(msg, {}, resolve);
+      });
+    },
   },
 };
-await import('../src/extension/background.ts');
-const url = 'https://www.bilibili.com/video/BVtest';
-const record = {
-  url, cid: 11, policy: VIDEO_CACHE_POLICY, completedAt: 100,
-  items: [
-    { text: '超过五个字也保存完整结果', time: 1, probability: 0.9 },
-    { text: '超过五个字也保存完整结果', time: 20, probability: 0.9 },
-    { text: '好看', time: 21, probability: 0.03 },
-  ],
-};
 
-test('URL ignores tracking/hash/trailing slash, but SPA navigation distinguishes parts', () => {
-  assert.equal(canonicalVideoUrl(url + '/?spm_id_from=a&t=90#reply'), url);
-  assert.equal(videoNavigationKey(url + '?spm_id_from=a'), videoNavigationKey(url));
-  assert.notEqual(videoNavigationKey(url + '?p=2'), videoNavigationKey(url + '?p=1'));
-});
+await import("../src/extension/background.ts");
+const {
+  getVideoCache,
+  putVideoCache,
+  bulkPutVideoCache,
+  deleteVideoCache,
+  listVideoCacheSummaries,
+  exportAllVideoCaches,
+  clearVideoCache,
+} = await import("../src/extension/video-cache.ts");
 
-test('real IndexedDB upgrade removes global stores; single latest slot preserves every result', async () => {
-  assert.equal(await hasVideoCache(), false);
-  await writeVideoCache(record);
-  assert.equal(await hasVideoCache(), true);
-  assert.deepEqual((await readVideoCache(url + '?spm_id_from=abc&t=10#x', 11)).items, record.items);
-  assert.equal(await readVideoCache(url, 12), null);
-  assert.equal(await readVideoCache('https://www.bilibili.com/video/BVother', 11), null);
-  await writeVideoCache({ ...record, cid: 22, completedAt: 200 });
-  assert.equal(await readVideoCache(url, 11), null);
-  assert.equal((await readVideoCache(url, 22)).items.length, 3);
-  // A slower write from an earlier completed analysis must not replace the newest video.
-  await writeVideoCache(record);
-  assert.ok(await readVideoCache(url, 22));
-  const db = await new Promise(resolve => {
-    const request = indexedDB.open(databaseName);
-    request.onsuccess = () => resolve(request.result);
-  });
-  assert.deepEqual([...db.objectStoreNames], ['last-video-analysis']);
-  db.close();
-  assert.equal(await clearVideoCache(), 1);
-  assert.equal(await hasVideoCache(), false);
-  assert.equal(await readVideoCache(url, 22), null);
-  assert.equal(await clearVideoCache(), 0);
-});
+function makeRecord(cid, title = `Video ${cid}`) {
+  return {
+    version: 2,
+    cid,
+    aid: cid + 1000,
+    url: `https://www.bilibili.com/video/BV1xx${cid}`,
+    title,
+    duration: 120,
+    profileId: "default",
+    profileName: "default",
+    analyzedAt: 1700000000000 + cid,
+    complete: true,
+    stats: emptyStats("USD"),
+    items: [
+      { text: "好听", time: 5, source: "ai", probability: 0.1 },
+      { text: "剧透", time: 15, source: "rule-hide" },
+    ],
+  };
+}
 
-test('bad/incompatible records are not reused; empty completed video remains cacheable', async () => {
-  await assert.rejects(writeVideoCache({ ...record, items: [{ text: 'x', time: 1, probability: 2 }] }), /无效/);
-  await writeVideoCache({ ...record, policy: 'old-policy', completedAt: 300 });
-  assert.equal(await readVideoCache(url, 11), null);
-  await writeVideoCache({ ...record, items: [], completedAt: 400 });
-  assert.deepEqual((await readVideoCache(url, 11)).items, []);
-});
+test("IndexedDB per-cid put/get/list/delete/clear and JSON export/import", async () => {
+  await clearVideoCache();
 
-test('cache is isolated by actual system prompt, not only model version', async () => {
-  const custom = '新的判断规则';
-  await writeVideoCache({ ...record, policy: getVideoCachePolicy(custom), completedAt: 500 });
-  assert.equal(await readVideoCache(url, 11), null);
-  assert.equal(await readVideoCache(url, 11, '另一个规则'), null);
-  assert.deepEqual((await readVideoCache(url, 11, custom)).items, record.items);
+  const r1 = makeRecord(101);
+  const r2 = makeRecord(202);
+  assert.equal(validVideoRecord(r1), true);
+
+  await putVideoCache(r1);
+  await putVideoCache(r2);
+
+  const fetched = await getVideoCache(101);
+  assert.equal(fetched?.title, "Video 101");
+
+  const summaries = await listVideoCacheSummaries();
+  assert.equal(summaries.length, 2);
+  assert.equal(summaries[0].cid, 202);
+
+  const exportedJson = exportVideoResultsToJson(await exportAllVideoCaches());
+  const parsed = parseImportedVideoResults(exportedJson);
+  assert.equal(parsed.length, 2);
+
+  await deleteVideoCache(101);
+  assert.equal(await getVideoCache(101), null);
+  assert.equal((await listVideoCacheSummaries()).length, 1);
+
+  parsed[0].title = "Overwritten";
+  await bulkPutVideoCache(parsed);
+  assert.equal((await getVideoCache(202))?.title, "Overwritten");
+
+  const cleared = await clearVideoCache();
+  assert.equal(cleared, 2);
+  assert.equal((await listVideoCacheSummaries()).length, 0);
 });

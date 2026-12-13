@@ -1,28 +1,23 @@
 import type {
-  AnalysisCacheClearPayload,
-  AnalysisCacheReadPayload,
   ErrorPayload,
   ExtensionRequest,
-  VideoAnalysisRecord,
   HttpResponsePayload,
   MainWorldOperation,
+  VideoAnalysisRecord,
+  VideoCacheClearPayload,
+  VideoCacheExportAllPayload,
+  VideoCacheGetPayload,
+  VideoCacheListPayload,
 } from "./messages";
-
-import { validVideoRecord } from "./video-cache";
+import { toVideoCacheSummary, validVideoRecord } from "./video-cache";
 
 const pendingRequests = new Map<string, AbortController>();
 
-const DATABASE_NAME = "spoiler-barrage-ai-filter";
-const DATABASE_VERSION = 4;
-const CACHE_STORE_NAME = "last-video-analysis";
-const OLD_GLOBAL_CACHE_STORE_NAME = "global-text-hash-cache";
-const OLD_VIDEO_CACHE_STORE_NAME = "video-analysis-cache";
-const LEGACY_CACHE_KEY = "dmRiskCache_v4";
-
-
+const DATABASE_NAME = "barrage-ai-filter";
+const DATABASE_VERSION = 1;
+const STORE_NAME = "video-results";
 
 let databasePromise: Promise<IDBDatabase> | null = null;
-let legacyCleanupPromise: Promise<void> | null = null;
 
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -34,8 +29,10 @@ function requestResult<T>(request: IDBRequest<T>): Promise<T> {
 function transactionComplete(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error || new Error("IndexedDB transaction failed"));
-    transaction.onabort = () => reject(transaction.error || new Error("IndexedDB transaction aborted"));
+    transaction.onerror = () =>
+      reject(transaction.error || new Error("IndexedDB transaction failed"));
+    transaction.onabort = () =>
+      reject(transaction.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -45,24 +42,21 @@ function openDatabase(): Promise<IDBDatabase> {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
-      if (database.objectStoreNames.contains("jev-probability-cache")) database.deleteObjectStore("jev-probability-cache");
-      if (database.objectStoreNames.contains(OLD_VIDEO_CACHE_STORE_NAME)) {
-        database.deleteObjectStore(OLD_VIDEO_CACHE_STORE_NAME);
-      }
-      if (database.objectStoreNames.contains(OLD_GLOBAL_CACHE_STORE_NAME)) {
-        database.deleteObjectStore(OLD_GLOBAL_CACHE_STORE_NAME);
-      }
-      if (!database.objectStoreNames.contains(CACHE_STORE_NAME)) {
-        database.createObjectStore(CACHE_STORE_NAME);
+      if (!database.objectStoreNames.contains(STORE_NAME)) {
+        database.createObjectStore(STORE_NAME, { keyPath: "cid" });
       }
     };
     request.onsuccess = () => {
       const database = request.result;
-      database.onversionchange = () => { database.close(); databasePromise = null; };
+      database.onversionchange = () => {
+        database.close();
+        databasePromise = null;
+      };
       resolve(database);
     };
-    request.onerror = () => reject(request.error || new Error("Unable to open analysis cache"));
-    request.onblocked = () => reject(new Error("Analysis cache upgrade is blocked"));
+    request.onerror = () =>
+      reject(request.error || new Error("Unable to open video cache database"));
+    request.onblocked = () => reject(new Error("Video cache upgrade is blocked"));
   });
   databasePromise.catch(() => {
     databasePromise = null;
@@ -70,72 +64,94 @@ function openDatabase(): Promise<IDBDatabase> {
   return databasePromise;
 }
 
-/** 清理旧版存储，当前缓存仅保存最后一次完成的视频分析。 */
-async function ensureLegacyCacheCleaned(): Promise<void> {
-  if (!legacyCleanupPromise) {
-    legacyCleanupPromise = chrome.storage.local.remove(LEGACY_CACHE_KEY).catch((error) => {
-      console.warn("[剧透弹幕AI过滤器] 旧视频缓存清理失败", error);
-    });
-  }
-  await legacyCleanupPromise;
-}
-
-async function analysisCacheStatus(): Promise<{ ok: true; hasCache: boolean }> {
-  const database = await openDatabase();
-  const transaction = database.transaction(CACHE_STORE_NAME, "readonly");
-  const [count] = await Promise.all([
-    requestResult(transaction.objectStore(CACHE_STORE_NAME).count("latest")),
-    transactionComplete(transaction),
-  ]);
-  return { ok: true, hasCache: count > 0 };
-}
-
-async function readAnalysisCache(): Promise<AnalysisCacheReadPayload> {
-  const database = await openDatabase();
-  const transaction = database.transaction(CACHE_STORE_NAME, "readonly");
-  const completion = transactionComplete(transaction);
+async function cacheGet(cid: number): Promise<VideoCacheGetPayload> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readonly");
   const [record] = await Promise.all([
-    requestResult(transaction.objectStore(CACHE_STORE_NAME).get("latest")),
-    completion,
+    requestResult(tx.objectStore(STORE_NAME).get(cid)),
+    transactionComplete(tx),
   ]);
   return { ok: true, record: validVideoRecord(record) ? record : null };
 }
 
-async function writeAnalysisCache(record: VideoAnalysisRecord): Promise<{ ok: true }> {
+async function cachePut(record: VideoAnalysisRecord): Promise<{ ok: true }> {
   if (!validVideoRecord(record)) throw new Error("视频分析结果无效");
-  const database = await openDatabase();
-  const transaction = database.transaction(CACHE_STORE_NAME, "readwrite");
-  const completion = transactionComplete(transaction);
-  const store = transaction.objectStore(CACHE_STORE_NAME);
-  // 同一个键原子覆盖，永远只有一个视频；较早完成的跨标签页写入不能覆盖较新的结果。
-  const previous = store.get("latest");
-  previous.onsuccess = () => {
-    if (!validVideoRecord(previous.result) || previous.result.completedAt <= record.completedAt) {
-      store.put(record, "latest");
-    }
-  };
-  await completion;
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readwrite");
+  tx.objectStore(STORE_NAME).put(record);
+  await transactionComplete(tx);
   return { ok: true };
 }
 
-async function clearAnalysisCache(): Promise<AnalysisCacheClearPayload> {
-  const database = await openDatabase();
-  const transaction = database.transaction(CACHE_STORE_NAME, "readwrite");
-  const completion = transactionComplete(transaction);
-  const store = transaction.objectStore(CACHE_STORE_NAME);
-  const request = store.count();
-  const countResult = new Promise<number>((resolve, reject) => {
-    request.onsuccess = () => { store.clear(); resolve(request.result); };
-    request.onerror = () => reject(request.error);
+async function cacheBulkPut(
+  records: VideoAnalysisRecord[],
+): Promise<{ ok: true; count: number }> {
+  for (const record of records) {
+    if (!validVideoRecord(record)) throw new Error("存在无效的视频分析记录");
+  }
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readwrite");
+  const store = tx.objectStore(STORE_NAME);
+  for (const record of records) {
+    store.put(record);
+  }
+  await transactionComplete(tx);
+  return { ok: true, count: records.length };
+}
+
+async function cacheDelete(cid: number): Promise<{ ok: true }> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readwrite");
+  tx.objectStore(STORE_NAME).delete(cid);
+  await transactionComplete(tx);
+  return { ok: true };
+}
+
+async function cacheList(): Promise<VideoCacheListPayload> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readonly");
+  const [all] = await Promise.all([
+    requestResult(tx.objectStore(STORE_NAME).getAll()),
+    transactionComplete(tx),
+  ]);
+  const summaries = (all as unknown[])
+    .filter(validVideoRecord)
+    .map(toVideoCacheSummary)
+    .sort((a, b) => b.analyzedAt - a.analyzedAt);
+  return { ok: true, summaries };
+}
+
+async function cacheExportAll(): Promise<VideoCacheExportAllPayload> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readonly");
+  const [all] = await Promise.all([
+    requestResult(tx.objectStore(STORE_NAME).getAll()),
+    transactionComplete(tx),
+  ]);
+  const records = (all as unknown[])
+    .filter(validVideoRecord)
+    .sort((a, b) => b.analyzedAt - a.analyzedAt);
+  return { ok: true, records };
+}
+
+async function cacheClear(): Promise<VideoCacheClearPayload> {
+  const db = await openDatabase();
+  const tx = db.transaction(STORE_NAME, "readwrite");
+  const store = tx.objectStore(STORE_NAME);
+  const countReq = store.count();
+  const count = await new Promise<number>((resolve, reject) => {
+    countReq.onsuccess = () => {
+      store.clear();
+      resolve(countReq.result);
+    };
+    countReq.onerror = () => reject(countReq.error);
   });
-  const [count] = await Promise.all([countResult, completion]);
+  await transactionComplete(tx);
   return { ok: true, count };
 }
 
-// 扩展升级后立即建立新缓存结构并清理旧视频缓存，不等待第一次分析请求。
-void ensureLegacyCacheCleaned();
 void openDatabase().catch((error) => {
-  console.warn("[剧透弹幕AI过滤器] 视频缓存初始化失败", error);
+  console.warn("[弹幕 AI 过滤器] 视频缓存初始化失败", error);
 });
 
 function errorPayload(error: unknown): ErrorPayload {
@@ -171,16 +187,45 @@ async function handleHttpRequest(
   }
 }
 
-function executeMainWorldOperation(operation: MainWorldOperation, args: unknown[]): unknown {
+function executeMainWorldOperation(
+  operation: MainWorldOperation,
+  args: unknown[],
+): unknown {
   const pageWindow = window as typeof window & {
     player?: {
       pause?: () => void;
       play?: () => void;
       seek?: (seconds: number) => void;
       setCurrentTime?: (seconds: number) => void;
+      getCurrentTime?: () => number;
+      getDuration?: () => number;
       getManifest?: () => { cid?: number | string; aid?: number | string } | null;
     };
     __INITIAL_STATE__?: any;
+  };
+
+  const readDuration = (): number => {
+    const p = pageWindow.player;
+    if (p && typeof p.getDuration === "function") {
+      try {
+        const d = Number(p.getDuration());
+        if (Number.isFinite(d) && d > 0) return d;
+      } catch {
+        // ignore
+      }
+    }
+    const videoEl = document.querySelector("video");
+    if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      return videoEl.duration;
+    }
+    const s = pageWindow.__INITIAL_STATE__;
+    const vd = s?.videoData;
+    if (vd && typeof vd.duration === "number" && vd.duration > 0) return vd.duration;
+    const ep = s && (s.epInfo || (s.h1 && s.h1.epInfo));
+    if (ep && typeof ep.duration === "number" && ep.duration > 0) {
+      return ep.duration > 36000 ? ep.duration / 1000 : ep.duration;
+    }
+    return 0;
   };
 
   if (operation === "control-playback") {
@@ -206,10 +251,30 @@ function executeMainWorldOperation(operation: MainWorldOperation, args: unknown[
     return "no-seek";
   }
 
+  if (operation === "read-playback-time") {
+    const p = pageWindow.player;
+    let currentTime = 0;
+    if (p && typeof p.getCurrentTime === "function") {
+      try {
+        const t = Number(p.getCurrentTime());
+        if (Number.isFinite(t) && t >= 0) currentTime = t;
+      } catch {
+        // ignore
+      }
+    } else {
+      const videoEl = document.querySelector("video");
+      if (videoEl && Number.isFinite(videoEl.currentTime) && videoEl.currentTime >= 0) {
+        currentTime = videoEl.currentTime;
+      }
+    }
+    return { currentTime, duration: readDuration() };
+  }
+
   const doc = document;
   const ogImage = doc.querySelector<HTMLMetaElement>('meta[property="og:image"]')?.content;
   const ogTitle = doc.querySelector<HTMLMetaElement>('meta[property="og:title"]')?.content;
   const fallbackTitle = ogTitle || doc.title || "";
+  const duration = readDuration();
   const player = pageWindow.player;
   if (player && typeof player.getManifest === "function") {
     try {
@@ -221,10 +286,11 @@ function executeMainWorldOperation(operation: MainWorldOperation, args: unknown[
           title: fallbackTitle,
           cover: ogImage ? String(ogImage).replace(/^http:/, "https:") : "",
           danmakuCount: "",
+          duration,
         };
       }
     } catch {
-      // 与原运行时保持一致，继续使用页面初始化状态兜底。
+      // fall through
     }
   }
 
@@ -245,6 +311,7 @@ function executeMainWorldOperation(operation: MainWorldOperation, args: unknown[
       title: video.title || fallbackTitle || "",
       cover: video.pic || ogImage || "",
       danmakuCount: videoDanmaku != null ? formatCount(videoDanmaku) : "",
+      duration,
     };
   }
   if (episode?.cid) {
@@ -254,6 +321,7 @@ function executeMainWorldOperation(operation: MainWorldOperation, args: unknown[
       title: episode.title || episode.long_title || fallbackTitle || "",
       cover: episode.pic || ogImage || "",
       danmakuCount: "",
+      duration,
     };
   }
   return null;
@@ -284,38 +352,41 @@ chrome.runtime.onMessage.addListener((message: ExtensionRequest, sender, sendRes
     sendResponse({ ok: true });
     return false;
   }
-
   if (message.type === "lf-http-request") {
     void handleHttpRequest(message).then(sendResponse);
     return true;
   }
-
   if (message.type === "lf-main-world") {
     void handleMainWorldRequest(message, sender).then(sendResponse);
     return true;
   }
-
-  if (message.type === "video-analysis-cache-status") {
-    void analysisCacheStatus().catch(errorPayload).then(sendResponse);
+  if (message.type === "video-cache-get") {
+    void cacheGet(message.cid).catch(errorPayload).then(sendResponse);
     return true;
   }
-
-  if (message.type === "video-analysis-cache-read") {
-    void readAnalysisCache().catch(errorPayload).then(sendResponse);
+  if (message.type === "video-cache-put") {
+    void cachePut(message.record).catch(errorPayload).then(sendResponse);
     return true;
   }
-
-  if (message.type === "video-analysis-cache-write") {
-    void writeAnalysisCache(message.record)
-      .catch(errorPayload)
-      .then(sendResponse);
+  if (message.type === "video-cache-bulk-put") {
+    void cacheBulkPut(message.records).catch(errorPayload).then(sendResponse);
     return true;
   }
-
-  if (message.type === "video-analysis-cache-clear") {
-    void clearAnalysisCache().catch(errorPayload).then(sendResponse);
+  if (message.type === "video-cache-delete") {
+    void cacheDelete(message.cid).catch(errorPayload).then(sendResponse);
     return true;
   }
-
+  if (message.type === "video-cache-list") {
+    void cacheList().catch(errorPayload).then(sendResponse);
+    return true;
+  }
+  if (message.type === "video-cache-export-all") {
+    void cacheExportAll().catch(errorPayload).then(sendResponse);
+    return true;
+  }
+  if (message.type === "video-cache-clear") {
+    void cacheClear().catch(errorPayload).then(sendResponse);
+    return true;
+  }
   return false;
 });

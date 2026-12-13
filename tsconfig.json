@@ -13,9 +13,8 @@
     "noEmit": true
   },
   "include": [
-    "main.js",
-    "components/**/*.vue",
     "src/**/*.ts",
+    "src/**/*.vue",
     "src/**/*.d.ts"
   ]
 }

@@ -1,38 +1,114 @@
-import type { ErrorPayload, VideoAnalysisRecord } from './messages';
-import { JEV_MODEL, JEV_ENDPOINT, resolveJevApi, type ApiConnection } from '../services/api-config';
-import { JEV_POLICY_VERSION, JEV_QUESTION, normalizeSystemPrompt } from '../services/prompts';
+import type {
+  AnalysisStats,
+  DanmakuDecisionItem,
+  DanmakuSource,
+  VideoAnalysisRecord,
+  VideoCacheSummary,
+} from "../core/types";
+import type {
+  ErrorPayload,
+  VideoCacheClearPayload,
+  VideoCacheExportAllPayload,
+  VideoCacheGetPayload,
+  VideoCacheListPayload,
+} from "./messages";
 
-/** 缓存链接不包含追踪参数、播放时间或 fragment；分 P 由 cid 区分。 */
 export function canonicalVideoUrl(url: string): string {
   const parsed = new URL(url);
-  return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
 
-/** SPA 导航还需关注 p 参数，其余 query 变化不表示换视频。 */
 export function videoNavigationKey(url: string): string {
   const parsed = new URL(url);
-  const part = Math.max(1, Number(parsed.searchParams.get('p')) || 1);
+  const part = Math.max(1, Number(parsed.searchParams.get("p")) || 1);
   return `${canonicalVideoUrl(url)}?p=${part}`;
 }
 
-export function getVideoCachePolicy(systemPrompt?: string, connection: ApiConnection = { baseUrl: JEV_ENDPOINT, model: JEV_MODEL }): string {
-  const api = resolveJevApi(connection);
-  const policy = [JEV_MODEL, JEV_POLICY_VERSION, normalizeSystemPrompt(systemPrompt), JEV_QUESTION];
-  // 原接口保持已有缓存可用；切换服务后不混用结果。
-  if (api.endpoint !== JEV_ENDPOINT || api.model !== JEV_MODEL) policy.push(api.endpoint, api.model);
-  return JSON.stringify(policy);
+const VALID_SOURCES = new Set<DanmakuSource>([
+  "ai",
+  "rule-hide",
+  "rule-show",
+  "pending",
+]);
+
+function validItem(item: unknown): item is DanmakuDecisionItem {
+  if (!item || typeof item !== "object") return false;
+  const entry = item as DanmakuDecisionItem;
+  if (typeof entry.text !== "string") return false;
+  if (typeof entry.time !== "number" || !Number.isFinite(entry.time) || entry.time < 0) {
+    return false;
+  }
+  if (!VALID_SOURCES.has(entry.source)) return false;
+  if (entry.source === "ai") {
+    if (
+      typeof entry.probability !== "number" ||
+      !Number.isFinite(entry.probability) ||
+      entry.probability < 0 ||
+      entry.probability > 1
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
-export const VIDEO_CACHE_POLICY = getVideoCachePolicy();
+
+function validStats(stats: unknown): stats is AnalysisStats {
+  if (!stats || typeof stats !== "object") return false;
+  const s = stats as AnalysisStats;
+  return (
+    typeof s.requestCount === "number" &&
+    Number.isFinite(s.requestCount) &&
+    s.requestCount >= 0 &&
+    typeof s.retryCount === "number" &&
+    Number.isFinite(s.retryCount) &&
+    s.retryCount >= 0 &&
+    typeof s.inputTokens === "number" &&
+    Number.isFinite(s.inputTokens) &&
+    s.inputTokens >= 0 &&
+    (s.currency === "CNY" || s.currency === "USD") &&
+    (s.costSource === "api" || s.costSource === "estimated" || s.costSource === "none")
+  );
+}
 
 export function validVideoRecord(value: unknown): value is VideoAnalysisRecord {
   const record = value as VideoAnalysisRecord | null;
-  return !!record && typeof record.url === 'string' &&
-    Number.isSafeInteger(record.cid) && record.cid > 0 &&
-    typeof record.policy === 'string' && Number.isFinite(record.completedAt) &&
-    Array.isArray(record.items) && record.items.every(item =>
-      typeof item?.text === 'string' && Number.isFinite(item.time) && item.time >= 0 &&
-      typeof item.probability === 'number' && Number.isFinite(item.probability) &&
-      item.probability >= 0 && item.probability <= 1);
+  return (
+    !!record &&
+    record.version === 2 &&
+    Number.isSafeInteger(record.cid) &&
+    record.cid > 0 &&
+    typeof record.aid === "number" &&
+    Number.isFinite(record.aid) &&
+    typeof record.url === "string" &&
+    typeof record.title === "string" &&
+    typeof record.duration === "number" &&
+    Number.isFinite(record.duration) &&
+    record.duration >= 0 &&
+    typeof record.profileId === "string" &&
+    typeof record.profileName === "string" &&
+    typeof record.analyzedAt === "number" &&
+    Number.isFinite(record.analyzedAt) &&
+    typeof record.complete === "boolean" &&
+    validStats(record.stats) &&
+    Array.isArray(record.items) &&
+    record.items.every(validItem)
+  );
+}
+
+export function toVideoCacheSummary(record: VideoAnalysisRecord): VideoCacheSummary {
+  return {
+    cid: record.cid,
+    aid: record.aid,
+    url: record.url,
+    title: record.title,
+    duration: record.duration,
+    profileId: record.profileId,
+    profileName: record.profileName,
+    analyzedAt: record.analyzedAt,
+    complete: record.complete,
+    totalItems: record.items.length,
+    stats: record.stats,
+  };
 }
 
 function checked<T extends { ok: boolean }>(payload: T | ErrorPayload): T {
@@ -40,26 +116,103 @@ function checked<T extends { ok: boolean }>(payload: T | ErrorPayload): T {
   return payload as T;
 }
 
-export async function readVideoCache(url: string, cid: number, systemPrompt?: string, connection?: ApiConnection): Promise<VideoAnalysisRecord | null> {
-  const payload = checked<{ ok: true; record: unknown }>(await chrome.runtime.sendMessage({ type: 'video-analysis-cache-read' }));
-  const record = payload.record;
-  if (!validVideoRecord(record) || record.policy !== getVideoCachePolicy(systemPrompt, connection) ||
-    record.cid !== cid || record.url !== canonicalVideoUrl(url)) return null;
-  return record;
+export async function getVideoCache(cid: number): Promise<VideoAnalysisRecord | null> {
+  const payload = checked<VideoCacheGetPayload>(
+    await chrome.runtime.sendMessage({ type: "video-cache-get", cid }),
+  );
+  return validVideoRecord(payload.record) ? payload.record : null;
 }
 
-export async function writeVideoCache(record: VideoAnalysisRecord): Promise<void> {
-  if (!validVideoRecord(record)) throw new Error('视频分析结果无效');
-  checked(await chrome.runtime.sendMessage({ type: 'video-analysis-cache-write', record }));
+export async function putVideoCache(record: VideoAnalysisRecord): Promise<void> {
+  if (!validVideoRecord(record)) throw new Error("视频分析结果无效");
+  checked(await chrome.runtime.sendMessage({ type: "video-cache-put", record }));
 }
 
-export async function clearVideoCache(): Promise<number> {
-  const payload = checked<{ ok: true; count: number }>(await chrome.runtime.sendMessage({ type: 'video-analysis-cache-clear' }));
+export async function bulkPutVideoCache(records: VideoAnalysisRecord[]): Promise<number> {
+  for (const record of records) {
+    if (!validVideoRecord(record)) {
+      throw new Error(`视频记录 (cid=${(record as { cid?: unknown })?.cid}) 格式无效`);
+    }
+  }
+  const payload = checked<{ ok: true; count: number }>(
+    await chrome.runtime.sendMessage({ type: "video-cache-bulk-put", records }),
+  );
   return payload.count;
 }
 
-/** 仅检查键是否存在，避免为按钮状态传输整份弹幕缓存。 */
-export async function hasVideoCache(): Promise<boolean> {
-  const payload = checked<{ ok: true; hasCache: boolean }>(await chrome.runtime.sendMessage({ type: 'video-analysis-cache-status' }));
-  return payload.hasCache;
+export async function deleteVideoCache(cid: number): Promise<void> {
+  checked(await chrome.runtime.sendMessage({ type: "video-cache-delete", cid }));
+}
+
+export async function listVideoCacheSummaries(): Promise<VideoCacheSummary[]> {
+  const payload = checked<VideoCacheListPayload>(
+    await chrome.runtime.sendMessage({ type: "video-cache-list" }),
+  );
+  return payload.summaries;
+}
+
+export async function exportAllVideoCaches(): Promise<VideoAnalysisRecord[]> {
+  const payload = checked<VideoCacheExportAllPayload>(
+    await chrome.runtime.sendMessage({ type: "video-cache-export-all" }),
+  );
+  return payload.records;
+}
+
+export async function clearVideoCache(): Promise<number> {
+  const payload = checked<VideoCacheClearPayload>(
+    await chrome.runtime.sendMessage({ type: "video-cache-clear" }),
+  );
+  return payload.count;
+}
+
+export type VideoResultsExportPayload = {
+  format: "barrage-ai-filter-results";
+  version: 2;
+  exportedAt: number;
+  records: VideoAnalysisRecord[];
+};
+
+export function exportVideoResultsToJson(records: VideoAnalysisRecord[]): string {
+  const payload: VideoResultsExportPayload = {
+    format: "barrage-ai-filter-results",
+    version: 2,
+    exportedAt: Date.now(),
+    records,
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function parseImportedVideoResults(jsonText: string): VideoAnalysisRecord[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    throw new Error("分析结果 JSON 格式无效");
+  }
+
+  let rawList: unknown[];
+  if (Array.isArray(parsed)) {
+    rawList = parsed;
+  } else if (parsed && typeof parsed === "object") {
+    const obj = parsed as Record<string, unknown>;
+    if (Array.isArray(obj.records)) {
+      rawList = obj.records;
+    } else if (typeof obj.cid === "number") {
+      rawList = [obj];
+    } else {
+      throw new Error("未找到有效的视频分析结果");
+    }
+  } else {
+    throw new Error("分析结果内容必须是 JSON 对象或数组");
+  }
+
+  if (rawList.length === 0) throw new Error("导入的分析结果为空");
+  const valid: VideoAnalysisRecord[] = [];
+  for (const item of rawList) {
+    if (!validVideoRecord(item)) {
+      throw new Error("导入的分析结果中存在格式无效的视频记录");
+    }
+    valid.push(item);
+  }
+  return valid;
 }

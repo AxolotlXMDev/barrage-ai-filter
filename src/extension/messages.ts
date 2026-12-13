@@ -1,14 +1,10 @@
-export type MainWorldOperation = "control-playback" | "seek" | "read-episode-info";
+import type { VideoAnalysisRecord, VideoCacheSummary } from "../core/types";
 
-import type { ScoredDanmaku } from '../services/probability';
-
-export type VideoAnalysisRecord = {
-  url: string;
-  cid: number;
-  policy: string;
-  completedAt: number;
-  items: ScoredDanmaku[];
-};
+export type MainWorldOperation =
+  | "control-playback"
+  | "seek"
+  | "read-episode-info"
+  | "read-playback-time";
 
 export type ExtensionRequest =
   | {
@@ -27,14 +23,29 @@ export type ExtensionRequest =
       args: unknown[];
     }
   | {
-      type: "video-analysis-cache-read" | "video-analysis-cache-status";
+      type: "video-cache-get";
+      cid: number;
     }
   | {
-      type: "video-analysis-cache-write";
+      type: "video-cache-put";
       record: VideoAnalysisRecord;
     }
   | {
-      type: "video-analysis-cache-clear";
+      type: "video-cache-bulk-put";
+      records: VideoAnalysisRecord[];
+    }
+  | {
+      type: "video-cache-delete";
+      cid: number;
+    }
+  | {
+      type: "video-cache-list";
+    }
+  | {
+      type: "video-cache-export-all";
+    }
+  | {
+      type: "video-cache-clear";
     };
 
 export type SerializableRequestInit = {
@@ -61,12 +72,24 @@ export type ErrorPayload = {
   errorMessage: string;
 };
 
-export type AnalysisCacheReadPayload = {
+export type VideoCacheGetPayload = {
   ok: true;
   record: VideoAnalysisRecord | null;
 };
 
-export type AnalysisCacheClearPayload = {
+export type VideoCacheListPayload = {
+  ok: true;
+  summaries: VideoCacheSummary[];
+};
+
+export type VideoCacheExportAllPayload = {
+  ok: true;
+  records: VideoAnalysisRecord[];
+};
+
+export type VideoCacheClearPayload = {
   ok: true;
   count: number;
 };
+
+export type { VideoAnalysisRecord, VideoCacheSummary };

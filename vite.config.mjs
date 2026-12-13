@@ -22,7 +22,7 @@ export default defineConfig(({ mode }) => {
           process.cwd(),
           background ? "src/extension/background.ts" : "src/extension/content.ts",
         ),
-        name: background ? "SpoilerBarrageBackground" : "SpoilerBarrageContent",
+        name: background ? "BarrageAiFilterBackground" : "BarrageAiFilterContent",
         formats: ["iife"],
         fileName: () => (background ? "background.js" : "content.js"),
       },

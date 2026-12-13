@@ -11,7 +11,7 @@ import { store } from "./state";
 /** 当前剧透弹幕替换文本(实时读取,用户可在设置里改)。
     留空表示"直接隐藏":把被屏蔽弹幕文本置空(节点无内容即不可见),而不是显示 <已屏蔽>。 */
 function maskText(): string {
-  return store.get().replaceText ?? "";
+  return store.getResolvedProfile().replaceText;
 }
 const WRAP_SELECTORS = [
   ".bpx-player-row-dm-wrap",
@@ -114,16 +114,21 @@ export function registerInterceptor(): () => void {
   };
 
   let lastItems = store.get().analysisItems;
-  let lastThreshold = store.get().hideThreshold;
+  let lastFiltered = store.get().filteredDm;
   let lastEnabled = store.get().interceptEnabled;
-  let lastReplacement = store.get().replaceText;
+  let lastReplacement = store.getResolvedProfile().replaceText;
   const unsubscribe = store.subscribe(state => {
-    if (state.analysisItems !== lastItems || state.hideThreshold !== lastThreshold ||
-      state.interceptEnabled !== lastEnabled || state.replaceText !== lastReplacement) {
+    const replacement = store.getResolvedProfile().replaceText;
+    if (
+      state.analysisItems !== lastItems ||
+      state.filteredDm !== lastFiltered ||
+      state.interceptEnabled !== lastEnabled ||
+      replacement !== lastReplacement
+    ) {
       lastItems = state.analysisItems;
-      lastThreshold = state.hideThreshold;
+      lastFiltered = state.filteredDm;
       lastEnabled = state.interceptEnabled;
-      lastReplacement = state.replaceText;
+      lastReplacement = replacement;
       sweep();
     }
   });
