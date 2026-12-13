@@ -1,4 +1,5 @@
 import { finalizeStats, formatCost } from "../core/cost";
+import { applyPromptVariables } from "../core/prompt-vars";
 import type {
   AnalysisStats,
   DanmakuDecisionItem,
@@ -338,7 +339,10 @@ export async function restoreLastVideo(): Promise<boolean> {
       `已加载共享缓存（由「${cached.profileName}」分析，共 ${cached.items.length} 条弹幕${cached.complete ? "" : "，部分待决策"}）`,
     );
 
-    const profile = store.getResolvedProfile();
+    const profile = applyPromptVariables(
+      store.getResolvedProfile(),
+      store.getPromptContext(),
+    );
     if (!cached.complete && profile.dynamicWindowSeconds > 0) {
       currentAbort?.abort();
       const abort = new AbortController();
@@ -408,9 +412,15 @@ export async function analyzeEpisode(
     const info = await readEpisodeInfo();
     guard();
     if (!info?.cid) throw new Error("无法读取当前视频 cid");
-    const { cid, aid, title, cover, danmakuCount, duration } = info;
+    const { cid, aid, title, cover, danmakuCount, duration, upName, videoDesc, videoTags, videoPart } = info;
     void store.rememberVideoProfile(cid, resolvedProfile.id);
-    store.resetForEpisode(cid, aid, title, cover, danmakuCount, duration);
+    store.resetForEpisode(cid, aid, title, cover, danmakuCount, duration, {
+      upName,
+      videoDesc,
+      videoTags,
+      videoPart,
+    });
+    const effectiveProfile = applyPromptVariables(resolvedProfile, store.getPromptContext());
     store.patch({ mode, phase: "analyzing" });
     store.pushLog(
       `开始分析：${title || "当前视频"}（cid=${cid}，配置：${resolvedProfile.name}）`,
@@ -433,8 +443,8 @@ export async function analyzeEpisode(
       }
     }
 
-    resolveJevApi(resolvedProfile);
-    buildApiHeaders(resolvedProfile);
+    resolveJevApi(effectiveProfile);
+    buildApiHeaders(effectiveProfile);
 
     if (mode === "auto") {
       await controlPlayback("pause");
@@ -447,13 +457,13 @@ export async function analyzeEpisode(
     store.patch({ totalCount: source.items.length });
 
     // 情况 A：全集一次性分析
-    if (resolvedProfile.dynamicWindowSeconds <= 0) {
+    if (effectiveProfile.dynamicWindowSeconds <= 0) {
       store.pushLog(
-        `全集决策模式：每批最多 ${resolvedProfile.batchSize} 条，并发 ${resolvedProfile.concurrency}`,
+        `全集决策模式：每批最多 ${effectiveProfile.batchSize} 条，并发 ${effectiveProfile.concurrency}`,
       );
       const result = await classifyDanmakuBatch(
         source.items,
-        resolvedProfile,
+        effectiveProfile,
         defaultRules,
         {
           signal: abort.signal,
@@ -546,7 +556,7 @@ export async function analyzeEpisode(
     }
 
     // 情况 B：动态窗口决策模式
-    const winSeconds = resolvedProfile.dynamicWindowSeconds;
+    const winSeconds = effectiveProfile.dynamicWindowSeconds;
     store.pushLog(`动态决策模式：窗口 ${winSeconds} 秒，按播放进度增量决策`);
     const sorted = [...source.items].sort((a, b) => a.time - b.time);
     const pendingItems: DanmakuDecisionItem[] = sorted.map((item) => ({
@@ -572,7 +582,7 @@ export async function analyzeEpisode(
 
     const firstResult = await classifyDanmakuBatch(
       firstInputs,
-      resolvedProfile,
+      effectiveProfile,
       defaultRules,
       {
         signal: abort.signal,
@@ -643,7 +653,7 @@ export async function analyzeEpisode(
         title: title || "未命名视频",
         duration: effectiveDuration,
         sourceComplete: source.complete,
-        profile: resolvedProfile,
+        profile: effectiveProfile,
         signal: abort.signal,
         initialAcc: {
           requestCount: firstResult.stats.requestCount,

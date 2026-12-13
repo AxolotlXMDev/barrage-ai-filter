@@ -273,30 +273,67 @@ function executeMainWorldOperation(
   const doc = document;
   const ogImage = doc.querySelector<HTMLMetaElement>('meta[property="og:image"]')?.content;
   const ogTitle = doc.querySelector<HTMLMetaElement>('meta[property="og:title"]')?.content;
+  const metaDesc = doc.querySelector<HTMLMetaElement>('meta[name="description"]')?.content;
   const fallbackTitle = ogTitle || doc.title || "";
   const duration = readDuration();
-  const player = pageWindow.player;
-  if (player && typeof player.getManifest === "function") {
-    try {
-      const manifest = player.getManifest();
-      if (manifest?.cid) {
-        return {
-          cid: Number(manifest.cid),
-          aid: manifest.aid ? Number(manifest.aid) : 0,
-          title: fallbackTitle,
-          cover: ogImage ? String(ogImage).replace(/^http:/, "https:") : "",
-          danmakuCount: "",
-          duration,
-        };
-      }
-    } catch {
-      // fall through
-    }
-  }
+
+  const readDomText = (selector: string): string => {
+    const el = doc.querySelector(selector);
+    return el?.textContent ? el.textContent.trim() : "";
+  };
+  const readDomTags = (): string[] => {
+    const nodes = doc.querySelectorAll(".tag-link, .video-tag-container .tag-txt");
+    const tags: string[] = [];
+    nodes.forEach((n) => {
+      const t = n.textContent?.trim();
+      if (t) tags.push(t);
+    });
+    return tags;
+  };
 
   const state = pageWindow.__INITIAL_STATE__;
   const episode = state && (state.epInfo || (state.h1 && state.h1.epInfo));
+  const mediaInfo = state && (state.mediaInfo || (state.h1 && state.h1.mediaInfo));
   const video = state && state.videoData;
+
+  const extractStateTags = (): string[] => {
+    const out: string[] = [];
+    if (video?.tname && typeof video.tname === "string") out.push(video.tname);
+    if (Array.isArray(state?.tags)) {
+      for (const t of state.tags) {
+        if (typeof t?.tag_name === "string" && t.tag_name.trim()) out.push(t.tag_name.trim());
+      }
+    }
+    if (Array.isArray(mediaInfo?.styles)) {
+      for (const s of mediaInfo.styles) {
+        if (typeof s === "string" && s.trim()) out.push(s.trim());
+      }
+    }
+    return out.length ? out : readDomTags();
+  };
+
+  const extractUpName = (): string => {
+    return (
+      video?.owner?.name ||
+      state?.upData?.name ||
+      state?.upInfo?.name ||
+      mediaInfo?.upInfo?.name ||
+      readDomText(".up-name, .up-detail-top .up-name, .staff-name") ||
+      ""
+    );
+  };
+
+  const extractVideoPart = (cidNum: number): string => {
+    if (Array.isArray(video?.pages) && video.pages.length > 1) {
+      const page = video.pages.find((p: any) => Number(p?.cid) === cidNum);
+      if (page?.part) return String(page.part);
+    }
+    if (episode) {
+      return episode.long_title || episode.titleFormat || episode.title || "";
+    }
+    return "";
+  };
+
   const videoDanmaku =
     video && video.stat && typeof video.stat.danmaku === "number"
       ? video.stat.danmaku
@@ -304,24 +341,80 @@ function executeMainWorldOperation(
   const formatCount = (count: number) =>
     count >= 10000 ? `${(count / 10000).toFixed(1)}万` : count.toLocaleString("en-US");
 
+  const player = pageWindow.player;
+  if (player && typeof player.getManifest === "function") {
+    try {
+      const manifest = player.getManifest();
+      if (manifest?.cid) {
+        const mCid = Number(manifest.cid);
+        const mAid = manifest.aid ? Number(manifest.aid) : 0;
+        const videoMatches =
+          !!video &&
+          ((mCid > 0 && Number(video.cid) === mCid) ||
+            (mAid > 0 && Number(video.aid) === mAid) ||
+            (Array.isArray(video.pages) &&
+              video.pages.some((p: any) => Number(p?.cid) === mCid)));
+        const epMatches =
+          !!episode &&
+          ((mCid > 0 && Number(episode.cid) === mCid) ||
+            (mAid > 0 && Number(episode.aid) === mAid));
+        const title = videoMatches
+          ? video.title || fallbackTitle
+          : epMatches
+            ? episode.title || episode.long_title || fallbackTitle
+            : fallbackTitle;
+        return {
+          cid: mCid,
+          aid: mAid,
+          title,
+          cover: ogImage ? String(ogImage).replace(/^http:/, "https:") : "",
+          danmakuCount: videoMatches && videoDanmaku != null ? formatCount(videoDanmaku) : "",
+          duration,
+          upName: videoMatches || epMatches ? extractUpName() : readDomText(".up-name"),
+          videoDesc: videoMatches
+            ? video.desc || metaDesc || ""
+            : epMatches
+              ? mediaInfo?.evaluate || metaDesc || ""
+              : metaDesc || "",
+          videoTags: videoMatches || epMatches ? extractStateTags() : readDomTags(),
+          videoPart: videoMatches || epMatches ? extractVideoPart(mCid) : "",
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
   if (video?.cid) {
+    const vCid = Number(video.cid);
     return {
-      cid: Number(video.cid),
+      cid: vCid,
       aid: video.aid ? Number(video.aid) : 0,
       title: video.title || fallbackTitle || "",
       cover: video.pic || ogImage || "",
       danmakuCount: videoDanmaku != null ? formatCount(videoDanmaku) : "",
       duration,
+      upName: extractUpName(),
+      videoDesc: video.desc || metaDesc || "",
+      videoTags: extractStateTags(),
+      videoPart: extractVideoPart(vCid),
     };
   }
   if (episode?.cid) {
+    const eCid = Number(episode.cid);
     return {
-      cid: Number(episode.cid),
+      cid: eCid,
       aid: episode.aid ? Number(episode.aid) : 0,
-      title: episode.title || episode.long_title || fallbackTitle || "",
+      title: mediaInfo?.title
+        ? `${mediaInfo.title} ${episode.title || episode.long_title || ""}`.trim()
+        : episode.title || episode.long_title || fallbackTitle || "",
       cover: episode.pic || ogImage || "",
       danmakuCount: "",
       duration,
+      upName: extractUpName(),
+      videoDesc: mediaInfo?.evaluate || metaDesc || "",
+      videoTags: extractStateTags(),
+      videoPart: extractVideoPart(eCid),
     };
   }
   return null;

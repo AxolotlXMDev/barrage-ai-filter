@@ -223,6 +223,7 @@ export function registerInterceptor(): () => void {
   let lastProfile = store.getResolvedProfile();
   let lastReplaceMode = lastProfile.replaceMode;
   let lastReplaceText = lastProfile.replaceText;
+  let lastThreshold = lastProfile.hideThreshold;
   const unsubscribe = store.subscribe(state => {
     const profile = store.getResolvedProfile();
     if (
@@ -230,13 +231,15 @@ export function registerInterceptor(): () => void {
       state.filteredDm !== lastFiltered ||
       state.interceptEnabled !== lastEnabled ||
       profile.replaceMode !== lastReplaceMode ||
-      profile.replaceText !== lastReplaceText
+      profile.replaceText !== lastReplaceText ||
+      profile.hideThreshold !== lastThreshold
     ) {
       lastItems = state.analysisItems;
       lastFiltered = state.filteredDm;
       lastEnabled = state.interceptEnabled;
       lastReplaceMode = profile.replaceMode;
       lastReplaceText = profile.replaceText;
+      lastThreshold = profile.hideThreshold;
       sweep();
     }
   });

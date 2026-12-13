@@ -1,5 +1,6 @@
 import { finalizeStats } from "../core/cost";
 import { DEFAULT_PROFILE_ID } from "../core/profiles";
+import { applyPromptVariables, type PromptVideoContext } from "../core/prompt-vars";
 import { evaluateRules } from "../core/rules";
 import type {
   AnalysisStats,
@@ -223,11 +224,15 @@ export type ApiTestResult =
   | { ok: true; elapsedMs: number; probability: number; apiCostUsd: number | null }
   | { ok: false; code: string; message: string };
 
-export async function testApi(profile: ResolvedProfile): Promise<ApiTestResult> {
+export async function testApi(
+  profile: ResolvedProfile,
+  ctx?: PromptVideoContext,
+): Promise<ApiTestResult> {
   try {
+    const rendered = applyPromptVariables(profile, ctx);
     const result = await requestDecisions(
       ["这是一条用于测试接口连通性的弹幕"],
-      profile,
+      rendered,
     );
     return {
       ok: true,

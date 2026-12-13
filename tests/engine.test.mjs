@@ -80,6 +80,7 @@ globalThis.LFRuntime = {
       cover: "",
       danmakuCount: "4",
       duration: 120,
+      upName: "测试UP",
     };
   },
 };
@@ -94,10 +95,12 @@ globalThis.fetch = async (url) => {
 
 let aiCalls = 0;
 let lastAiTexts = [];
+let lastAiBody = null;
 globalThis.LFHttp = {
   async request(_url, init) {
     aiCalls++;
     const body = JSON.parse(init.body);
+    lastAiBody = body;
     const entries = Object.entries(body.questions);
     lastAiTexts = entries.map(([, q]) => q.instructions.danmaku);
     const answers = Object.fromEntries(
@@ -303,4 +306,22 @@ test("per-video profile selection persists per cid and falls back to default", a
   await store.saveSettings({ profiles: [def] });
   assert.equal(await store.applyVideoProfile(4004), false);
   assert.equal(store.get().activeProfileId, "default");
+});
+
+test("analyzeEpisode interpolates prompt template variables into Jev request", async () => {
+  await clearVideoCache();
+  lastAiBody = null;
+  segData = [{ text: "测试弹幕", progressMs: 1000 }];
+
+  const def = createDefaultProfile();
+  def.apiKey = "sk-test";
+  def.systemPrompt = "视频：${video_name}；UP：${up_name}";
+  def.question = "在《${vedio_name}》中是否剧透？";
+  await store.saveSettings({ profiles: [def], activeProfileId: "default", mode: "manual" });
+
+  store.patch({ upName: "测试UP" });
+  const res = await analyzeEpisode({ mode: "manual", force: true });
+  assert.equal(res.ok, true);
+  assert.equal(lastAiBody?.state, "视频：测试视频；UP：测试UP");
+  assert.equal(lastAiBody?.questions?.dm_0?.instructions?.question, "在《测试视频》中是否剧透？");
 });

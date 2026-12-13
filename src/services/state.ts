@@ -7,6 +7,7 @@ import {
   resolveDefaultProfile,
   resolveProfile,
 } from "../core/profiles";
+import type { PromptVideoContext } from "../core/prompt-vars";
 import type {
   AnalysisStats,
   DanmakuDecisionItem,
@@ -15,7 +16,7 @@ import type {
   ProfileConfig,
   ResolvedProfile,
 } from "../core/types";
-import { fetchViewDanmakuCount, formatCount, segUrl } from "./bilibili";
+import { fetchViewMetadata, formatCount, segUrl } from "./bilibili";
 
 const SETTINGS_KEY = "barrageAiFilterSettings_v2";
 const VIDEO_PROFILES_KEY = "barrageVideoProfiles_v2";
@@ -46,6 +47,10 @@ export type FilterState = {
   cover: string;
   danmakuCount: string;
   duration: number;
+  upName: string;
+  videoDesc: string;
+  videoTags: string[];
+  videoPart: string;
   resumeOnDone: boolean;
   profiles: ProfileConfig[];
   activeProfileId: string;
@@ -76,6 +81,10 @@ function defaultState(): FilterState {
     cover: "",
     danmakuCount: "",
     duration: 0,
+    upName: "",
+    videoDesc: "",
+    videoTags: [],
+    videoPart: "",
     resumeOnDone: true,
     profiles: [def],
     activeProfileId: DEFAULT_PROFILE_ID,
@@ -127,6 +136,17 @@ class StateStore {
       this.state.profiles.find((p) => p.id === this.state.activeProfileId) ??
       this.getDefaultProfile()
     );
+  }
+
+  getPromptContext(): PromptVideoContext {
+    return {
+      title: this.state.title,
+      upName: this.state.upName,
+      desc: this.state.videoDesc,
+      tags: this.state.videoTags,
+      part: this.state.videoPart,
+      duration: this.state.duration,
+    };
   }
 
   getResolvedProfile(profileId?: string): ResolvedProfile {
@@ -196,6 +216,12 @@ class StateStore {
     cover: string,
     danmakuCount: string,
     duration = 0,
+    meta?: {
+      upName?: string;
+      videoDesc?: string;
+      videoTags?: string[];
+      videoPart?: string;
+    },
   ): void {
     this.decisionMap.clear();
     this.state = {
@@ -206,6 +232,10 @@ class StateStore {
       cover,
       danmakuCount,
       duration,
+      upName: meta?.upName ?? this.state.upName,
+      videoDesc: meta?.videoDesc ?? this.state.videoDesc,
+      videoTags: meta?.videoTags ?? this.state.videoTags,
+      videoPart: meta?.videoPart ?? this.state.videoPart,
       mode: this.state.mode,
       resumeOnDone: this.state.resumeOnDone,
       profiles: this.state.profiles,
@@ -410,6 +440,10 @@ export async function readEpisodeInfo(): Promise<{
   cover: string;
   danmakuCount: string;
   duration: number;
+  upName: string;
+  videoDesc: string;
+  videoTags: string[];
+  videoPart: string;
 } | null> {
   try {
     const info = await LFRuntime.runInMainWorld<{
@@ -419,19 +453,42 @@ export async function readEpisodeInfo(): Promise<{
       cover: string;
       danmakuCount: string;
       duration?: number;
+      upName?: string;
+      videoDesc?: string;
+      videoTags?: string[];
+      videoPart?: string;
     } | null>(() => null);
     if (info && info.cid) {
-      if (!info.danmakuCount && info.aid) {
-        const viaApi = await fetchViewDanmakuCount(info.aid);
-        if (viaApi) info.danmakuCount = viaApi;
+      let danmakuCount = info.danmakuCount || "";
+      let title = info.title || "";
+      let upName = info.upName || "";
+      let videoDesc = info.videoDesc || "";
+      const videoTags = Array.isArray(info.videoTags) ? [...info.videoTags] : [];
+      const videoPart = info.videoPart || "";
+
+      if (info.aid && (!danmakuCount || !upName || !videoDesc)) {
+        const viaApi = await fetchViewMetadata(info.aid);
+        if (viaApi) {
+          if (!danmakuCount && viaApi.danmakuCount) danmakuCount = viaApi.danmakuCount;
+          if (!title && viaApi.title) title = viaApi.title;
+          if (!upName && viaApi.upName) upName = viaApi.upName;
+          if (!videoDesc && viaApi.desc) videoDesc = viaApi.desc;
+          if (viaApi.tname && !videoTags.includes(viaApi.tname)) {
+            videoTags.unshift(viaApi.tname);
+          }
+        }
       }
       return {
         cid: info.cid,
         aid: info.aid || 0,
-        title: info.title || "",
+        title,
         cover: info.cover || "",
-        danmakuCount: info.danmakuCount || "",
+        danmakuCount,
         duration: typeof info.duration === "number" && Number.isFinite(info.duration) ? info.duration : 0,
+        upName,
+        videoDesc,
+        videoTags,
+        videoPart,
       };
     }
   } catch {

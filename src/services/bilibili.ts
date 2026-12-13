@@ -87,12 +87,18 @@ export function hasHigh(risks: boolean[]): boolean {
   return risks.includes(true);
 }
 
+export type ViewMetadata = {
+  danmakuCount?: string;
+  title?: string;
+  upName?: string;
+  desc?: string;
+  tname?: string;
+};
+
 /**
- * 通过 x/web-interface/view 接口取【当前这一视频/集】的弹幕总数(stat.danmaku)。
- * 视频页可直接读 __INITIAL_STATE__.videoData.stat.danmaku;此接口用于番剧页等
- * 页面状态里没有该字段的场景(aid 取自播放器 manifest)。返回可展示的字符串(如"142,911")。
+ * 通过 x/web-interface/view 接口取当前视频的补充元信息（弹幕数、标题、UP主、简介、分区）。
  */
-export async function fetchViewDanmakuCount(aid: number): Promise<string | null> {
+export async function fetchViewMetadata(aid: number): Promise<ViewMetadata | null> {
   if (!aid) return null;
   try {
     const resp = await fetch(`https://api.bilibili.com/x/web-interface/view?aid=${aid}`, {
@@ -101,12 +107,24 @@ export async function fetchViewDanmakuCount(aid: number): Promise<string | null>
     });
     if (!resp.ok) return null;
     const j: any = await resp.json();
-    const n = j?.data?.stat?.danmaku;
-    if (typeof n === "number") return formatCount(n);
-    return null;
+    const d = j?.data;
+    if (!d || typeof d !== "object") return null;
+    const n = d?.stat?.danmaku;
+    return {
+      danmakuCount: typeof n === "number" ? formatCount(n) : undefined,
+      title: typeof d.title === "string" ? d.title : undefined,
+      upName: typeof d?.owner?.name === "string" ? d.owner.name : undefined,
+      desc: typeof d.desc === "string" ? d.desc : undefined,
+      tname: typeof d.tname === "string" ? d.tname : undefined,
+    };
   } catch {
     return null;
   }
+}
+
+export async function fetchViewDanmakuCount(aid: number): Promise<string | null> {
+  const meta = await fetchViewMetadata(aid);
+  return meta?.danmakuCount ?? null;
 }
 
 /** 数字格式化为带千分位/万的中文展示 */

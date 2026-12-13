@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { formatCost } from "../core/cost";
+import {
+  createDefaultProfile,
+  DEFAULT_PROFILE_ID,
+  resolveProfile,
+} from "../core/profiles";
 import type { VideoAnalysisRecord } from "../core/types";
 import { canonicalVideoUrl, exportVideoResultsToJson } from "../extension/video-cache";
 import { runOnce, stop } from "../services/engine";
@@ -130,7 +135,14 @@ onUnmounted(() => {
   cleanupResizeListener?.();
 });
 
-const resolved = computed(() => store.getResolvedProfile());
+const resolved = computed(() => {
+  const profiles = state.value.profiles;
+  const def =
+    profiles.find((p) => p.id === DEFAULT_PROFILE_ID) ?? createDefaultProfile();
+  const active =
+    profiles.find((p) => p.id === state.value.activeProfileId) ?? def;
+  return resolveProfile(active, def);
+});
 const isAnalyzing = computed(() => state.value.phase === "analyzing");
 const isDone = computed(() => state.value.phase === "done");
 

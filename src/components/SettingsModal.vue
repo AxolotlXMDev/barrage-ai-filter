@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { formatAmount, formatCost } from "../core/cost";
+import {
+  getPromptVariablePreview,
+  PROMPT_VARIABLES,
+} from "../core/prompt-vars";
 import {
   createDefaultProfile,
   createEmptyProfile,
@@ -60,6 +64,33 @@ const cacheLoading = ref(false);
 
 const profileFileInput = ref<HTMLInputElement | null>(null);
 const resultFileInput = ref<HTMLInputElement | null>(null);
+const systemPromptRef = ref<HTMLTextAreaElement | null>(null);
+const questionInputRef = ref<HTMLInputElement | null>(null);
+const lastPromptTarget = ref<"systemPrompt" | "question">("systemPrompt");
+
+function promptVarTitle(key: string, label: string): string {
+  const preview = getPromptVariablePreview(key, store.getPromptContext());
+  return preview ? `${label}（当前：${preview}）` : `${label}（点击插入）`;
+}
+
+function insertPromptVar(token: string) {
+  const target = lastPromptTarget.value;
+  const el = target === "question" ? questionInputRef.value : systemPromptRef.value;
+  const current = selectedProfile.value[target] ?? "";
+  if (el && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number") {
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const nextVal = current.slice(0, start) + token + current.slice(end);
+    selectedProfile.value[target] = nextVal;
+    void nextTick(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
+    });
+    return;
+  }
+  selectedProfile.value[target] = current ? `${current}${token}` : token;
+}
 
 function cloneProfiles(list: ProfileConfig[]): ProfileConfig[] {
   return JSON.parse(JSON.stringify(list)) as ProfileConfig[];
@@ -210,7 +241,7 @@ async function runApiTest() {
   testing.value = true;
   testResult.value = null;
   try {
-    const res = await testApi(resolvedSelected.value);
+    const res = await testApi(resolvedSelected.value, store.getPromptContext());
     if (res.ok) {
       const costTip =
         res.apiCostUsd !== null ? `，平台费用 ${formatAmount(res.apiCostUsd, "USD")}` : "";
@@ -605,21 +636,39 @@ async function clearAllCaches() {
             <label class="field full">
               <span>System Prompt（Jev state）</span>
               <textarea
+                ref="systemPromptRef"
                 v-model="selectedProfile.systemPrompt"
                 rows="3"
+                @focus="lastPromptTarget = 'systemPrompt'"
                 :placeholder="
                   isSelectedDefault
                     ? ''
                     : `留空继承 default：${resolvedDefault.systemPrompt.slice(0, 48)}…`
                 "
               />
+              <div class="var-bar">
+                <span class="var-label">可选变量（点击插入）：</span>
+                <button
+                  v-for="v in PROMPT_VARIABLES"
+                  :key="v.key"
+                  type="button"
+                  class="var-chip"
+                  :title="promptVarTitle(v.key, v.label)"
+                  @click="insertPromptVar(v.token)"
+                >
+                  <code>{{ v.token }}</code>
+                  <span>{{ v.label }}</span>
+                </button>
+              </div>
             </label>
 
             <label class="field full">
               <span>逐条判定问题（Jev question）</span>
               <input
+                ref="questionInputRef"
                 v-model="selectedProfile.question"
                 type="text"
+                @focus="lastPromptTarget = 'question'"
                 :placeholder="
                   isSelectedDefault
                     ? '这条弹幕是否应该被屏蔽？'
@@ -1162,6 +1211,39 @@ async function clearAllCaches() {
 .p-badge.muted {
   background: #e5e7eb;
   color: #4b5563;
+}
+.var-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+}
+.var-label {
+  font-size: 11px;
+  color: #64748b;
+}
+.var-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid #d9dee6;
+  border-radius: 999px;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 11px;
+  cursor: pointer;
+}
+.var-chip:hover {
+  background: #e6f6fc;
+  border-color: #99daf0;
+  color: #0077a3;
+}
+.var-chip code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #00a1d6;
 }
 .io-box {
   border-top: 1px solid #ebeef3;

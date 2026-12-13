@@ -59,6 +59,10 @@ function refreshVideoInfo(
           cover: info.cover || "",
           danmakuCount: info.danmakuCount || "",
           duration: info.duration || 0,
+          upName: info.upName || "",
+          videoDesc: info.videoDesc || "",
+          videoTags: info.videoTags || [],
+          videoPart: info.videoPart || "",
         });
         await store.applyVideoProfile(info.cid);
         await restoreLastVideo();

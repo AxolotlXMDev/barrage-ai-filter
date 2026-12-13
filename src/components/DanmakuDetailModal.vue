@@ -21,7 +21,14 @@ const emit = defineEmits<{
   seek: [seconds: number];
 }>();
 
-type FilterTab = "all" | "hidden" | "rule-hide" | "rule-show" | "pending";
+type FilterTab =
+  | "all"
+  | "hidden"
+  | "rule-hide"
+  | "rule-show"
+  | "ai-hide"
+  | "ai-show"
+  | "pending";
 type SortOrder = "time-asc" | "time-desc" | "prob-desc" | "prob-asc";
 
 const filterTab = ref<FilterTab>("all");
@@ -48,6 +55,12 @@ const filteredItems = computed(() => {
     }
     if (filterTab.value === "rule-hide") return item.source === "rule-hide";
     if (filterTab.value === "rule-show") return item.source === "rule-show";
+    if (filterTab.value === "ai-hide") {
+      return item.source === "ai" && isItemHidden(item, props.threshold, props.interceptEnabled);
+    }
+    if (filterTab.value === "ai-show") {
+      return item.source === "ai" && !isItemHidden(item, props.threshold, props.interceptEnabled);
+    }
     if (filterTab.value === "pending") return item.source === "pending";
     return true;
   });
@@ -163,7 +176,7 @@ function badgeClass(item: DanmakuDecisionItem): string {
   if (item.source === "pending") return "badge-pending";
   return isItemHidden(item, props.threshold, props.interceptEnabled)
     ? "badge-hide"
-    : "badge-ai-ok";
+    : "badge-show";
 }
 </script>
 
@@ -178,10 +191,50 @@ function badgeClass(item: DanmakuDecisionItem): string {
       <div class="toolbar">
         <div class="tabs">
           <button :class="{ active: filterTab === 'all' }" @click="filterTab = 'all'">全部</button>
-          <button :class="{ active: filterTab === 'hidden' }" @click="filterTab = 'hidden'">已屏蔽</button>
-          <button :class="{ active: filterTab === 'rule-hide' }" @click="filterTab = 'rule-hide'">规则屏蔽</button>
-          <button :class="{ active: filterTab === 'rule-show' }" @click="filterTab = 'rule-show'">规则放行</button>
-          <button :class="{ active: filterTab === 'pending' }" @click="filterTab = 'pending'">待决策</button>
+          <button
+            class="tab-red"
+            :class="{ active: filterTab === 'hidden' }"
+            @click="filterTab = 'hidden'"
+          >
+            已屏蔽
+          </button>
+          <span class="tab-divider" aria-hidden="true"></span>
+          <button
+            class="tab-red"
+            :class="{ active: filterTab === 'rule-hide' }"
+            @click="filterTab = 'rule-hide'"
+          >
+            规则屏蔽
+          </button>
+          <button
+            class="tab-green"
+            :class="{ active: filterTab === 'rule-show' }"
+            @click="filterTab = 'rule-show'"
+          >
+            规则放行
+          </button>
+          <span class="tab-divider" aria-hidden="true"></span>
+          <button
+            class="tab-red"
+            :class="{ active: filterTab === 'ai-hide' }"
+            @click="filterTab = 'ai-hide'"
+          >
+            决策屏蔽
+          </button>
+          <button
+            class="tab-green"
+            :class="{ active: filterTab === 'ai-show' }"
+            @click="filterTab = 'ai-show'"
+          >
+            决策放行
+          </button>
+          <button
+            class="tab-yellow"
+            :class="{ active: filterTab === 'pending' }"
+            @click="filterTab = 'pending'"
+          >
+            待决策
+          </button>
         </div>
         <div class="controls">
           <input
@@ -295,8 +348,16 @@ function badgeClass(item: DanmakuDecisionItem): string {
 }
 .tabs {
   display: flex;
+  align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+.tab-divider {
+  width: 1px;
+  height: 16px;
+  background: #d9dee6;
+  margin: 0 2px;
+  align-self: center;
 }
 .tabs button {
   border: 1px solid #e4e7ec;
@@ -310,6 +371,36 @@ function badgeClass(item: DanmakuDecisionItem): string {
 .tabs button.active {
   background: #00a1d6;
   border-color: #00a1d6;
+  color: #fff;
+}
+.tabs button.tab-red {
+  color: #dc2626;
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+.tabs button.tab-red.active {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #fff;
+}
+.tabs button.tab-green {
+  color: #16a34a;
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+}
+.tabs button.tab-green.active {
+  background: #16a34a;
+  border-color: #16a34a;
+  color: #fff;
+}
+.tabs button.tab-yellow {
+  color: #d97706;
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+.tabs button.tab-yellow.active {
+  background: #d97706;
+  border-color: #d97706;
   color: #fff;
 }
 .controls {
