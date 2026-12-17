@@ -16,7 +16,14 @@ import type {
   ProfileConfig,
   ResolvedProfile,
 } from "../core/types";
-import { fetchViewMetadata, formatCount, segUrl } from "./bilibili";
+import {
+  bridgeControlPlayback,
+  bridgeReadEpisodeInfo,
+  bridgeReadPlaybackTime,
+  bridgeSeekTo,
+} from "../extension/page-bridge";
+import { storageGet, storageSet } from "../extension/storage";
+import { fetchViewMetadata } from "./bilibili";
 
 const SETTINGS_KEY = "barrageAiFilterSettings_v2";
 const VIDEO_PROFILES_KEY = "barrageVideoProfiles_v2";
@@ -31,7 +38,7 @@ type VideoProfileEntry = {
 
 export type PanelPosition = { left: number; top: number };
 
-export type Phase = "idle" | "paused" | "analyzing" | "done" | "error";
+export type Phase = "idle" | "analyzing" | "done" | "error";
 
 export type FilteredDm = {
   text: string;
@@ -65,7 +72,6 @@ export type FilterState = {
   totalCount: number;
   progress: number;
   errorMsg: string;
-  handledEp: string | null;
   logs: string[];
   interceptEnabled: boolean;
 };
@@ -99,7 +105,6 @@ function defaultState(): FilterState {
     totalCount: 0,
     progress: 0,
     errorMsg: "",
-    handledEp: null,
     logs: [],
     interceptEnabled: true,
   };
@@ -110,6 +115,7 @@ class StateStore {
   private listeners = new Set<(s: FilterState) => void>();
   private decisionMap = new Map<string, DanmakuDecisionItem>();
   private globalProfileId: string = DEFAULT_PROFILE_ID;
+  private cachedResolvedProfile: ResolvedProfile | null = null;
 
   get(): FilterState {
     return this.state;
@@ -150,11 +156,15 @@ class StateStore {
   }
 
   getResolvedProfile(profileId?: string): ResolvedProfile {
-    const def = this.getDefaultProfile();
-    if (!profileId || profileId === DEFAULT_PROFILE_ID) {
-      if (profileId === DEFAULT_PROFILE_ID) return resolveDefaultProfile(def);
-      return resolveProfile(this.getActiveProfile(), def);
+    if (!profileId) {
+      if (!this.cachedResolvedProfile) {
+        const def = this.getDefaultProfile();
+        this.cachedResolvedProfile = resolveProfile(this.getActiveProfile(), def);
+      }
+      return this.cachedResolvedProfile;
     }
+    const def = this.getDefaultProfile();
+    if (profileId === DEFAULT_PROFILE_ID) return resolveDefaultProfile(def);
     const target = this.state.profiles.find((p) => p.id === profileId) ?? def;
     return resolveProfile(target, def);
   }
@@ -190,6 +200,9 @@ class StateStore {
 
   patch(p: Partial<FilterState>): void {
     Object.assign(this.state, p);
+    if (p.profiles !== undefined || p.activeProfileId !== undefined) {
+      this.cachedResolvedProfile = null;
+    }
     if (
       p.analysisItems !== undefined ||
       p.profiles !== undefined ||
@@ -261,7 +274,7 @@ class StateStore {
   async rememberVideoProfile(cid: number, profileId: string): Promise<void> {
     if (!Number.isSafeInteger(cid) || cid <= 0) return;
     try {
-      const raw = await LFStore.get<Record<string, VideoProfileEntry>>(VIDEO_PROFILES_KEY, {});
+      const raw = await storageGet<Record<string, VideoProfileEntry>>(VIDEO_PROFILES_KEY, {});
       const map: Record<string, VideoProfileEntry> =
         raw && typeof raw === "object" && !Array.isArray(raw) ? { ...raw } : {};
       map[String(cid)] = { profileId, updatedAt: Date.now() };
@@ -272,7 +285,7 @@ class StateStore {
           delete map[k];
         }
       }
-      await LFStore.set(VIDEO_PROFILES_KEY, map);
+      await storageSet(VIDEO_PROFILES_KEY, map);
     } catch {
       // 环境不支持存储时静默
     }
@@ -281,7 +294,7 @@ class StateStore {
   async getRememberedVideoProfile(cid: number): Promise<string | null> {
     if (!Number.isSafeInteger(cid) || cid <= 0) return null;
     try {
-      const raw = await LFStore.get<Record<string, VideoProfileEntry>>(VIDEO_PROFILES_KEY, {});
+      const raw = await storageGet<Record<string, VideoProfileEntry>>(VIDEO_PROFILES_KEY, {});
       const entry = raw && typeof raw === "object" ? raw[String(cid)] : undefined;
       return entry && typeof entry.profileId === "string" && entry.profileId
         ? entry.profileId
@@ -352,7 +365,7 @@ class StateStore {
         resumeOnDone: this.state.resumeOnDone,
         profiles: this.state.profiles,
       };
-      await LFStore.set(SETTINGS_KEY, payload);
+      await storageSet(SETTINGS_KEY, payload);
     } catch {
       // 环境不支持存储时静默
     }
@@ -378,7 +391,7 @@ class StateStore {
 
   async loadSettings(): Promise<GlobalSettings | null> {
     try {
-      const saved = await LFStore.get<GlobalSettings | null>(SETTINGS_KEY, null);
+      const saved = await storageGet<GlobalSettings | null>(SETTINGS_KEY, null);
       if (saved && typeof saved === "object" && Array.isArray(saved.profiles)) {
         const profiles = ensureProfilesValid(saved.profiles);
         const activeProfileId = profiles.some((p) => p.id === saved.activeProfileId)
@@ -419,7 +432,7 @@ export const store = new StateStore();
 
 export async function controlPlayback(action: "pause" | "play"): Promise<void> {
   try {
-    await LFRuntime.runInMainWorld(() => "noop", { args: [action] });
+    await bridgeControlPlayback(action);
   } catch {
     // 静默
   }
@@ -427,7 +440,7 @@ export async function controlPlayback(action: "pause" | "play"): Promise<void> {
 
 export async function seekTo(seconds: number): Promise<void> {
   try {
-    await LFRuntime.runInMainWorld(() => "noop", { args: [seconds] });
+    await bridgeSeekTo(seconds);
   } catch {
     // 静默
   }
@@ -446,18 +459,7 @@ export async function readEpisodeInfo(): Promise<{
   videoPart: string;
 } | null> {
   try {
-    const info = await LFRuntime.runInMainWorld<{
-      cid: number;
-      aid: number;
-      title: string;
-      cover: string;
-      danmakuCount: string;
-      duration?: number;
-      upName?: string;
-      videoDesc?: string;
-      videoTags?: string[];
-      videoPart?: string;
-    } | null>(() => null);
+    const info = await bridgeReadEpisodeInfo();
     if (info && info.cid) {
       let danmakuCount = info.danmakuCount || "";
       let title = info.title || "";
@@ -513,10 +515,7 @@ export async function readPlaybackTime(): Promise<{
     };
   }
   try {
-    const res = await LFRuntime.runInMainWorld<{
-      currentTime?: number;
-      duration?: number;
-    } | null>(() => null, { args: ["__playback_time__"] });
+    const res = await bridgeReadPlaybackTime();
     return {
       currentTime:
         typeof res?.currentTime === "number" && Number.isFinite(res.currentTime)
@@ -532,26 +531,23 @@ export async function readPlaybackTime(): Promise<{
   }
 }
 
-export { segUrl };
-
-const CURSOR_ANCHOR_ID = "lf-spoiler-cursor-anchor";
 let hidePanelFrame: number | null = null;
 
 export async function loadPanelVisibility(): Promise<boolean> {
   try {
-    return (await LFStore.get<boolean>(PANEL_VISIBLE_KEY, false)) === true;
+    return (await storageGet<boolean>(PANEL_VISIBLE_KEY, false)) === true;
   } catch {
     return false;
   }
 }
 
 function savePanelVisibility(visible: boolean): void {
-  void LFStore.set(PANEL_VISIBLE_KEY, visible).catch(() => undefined);
+  void storageSet(PANEL_VISIBLE_KEY, visible).catch(() => undefined);
 }
 
 export async function loadPanelPosition(): Promise<PanelPosition | null> {
   try {
-    const pos = await LFStore.get<PanelPosition | null>(PANEL_POS_KEY, null);
+    const pos = await storageGet<PanelPosition | null>(PANEL_POS_KEY, null);
     if (
       pos &&
       typeof pos.left === "number" &&
@@ -568,42 +564,15 @@ export async function loadPanelPosition(): Promise<PanelPosition | null> {
 }
 
 export function savePanelPosition(pos: PanelPosition): void {
-  void LFStore.set(PANEL_POS_KEY, {
+  void storageSet(PANEL_POS_KEY, {
     left: Math.round(pos.left),
     top: Math.round(pos.top),
   }).catch(() => undefined);
 }
 
-function ensureCursorAnchor(x: number, y: number): void {
-  let anchor = document.getElementById(CURSOR_ANCHOR_ID);
-  if (!anchor) {
-    anchor = document.createElement("div");
-    anchor.id = CURSOR_ANCHOR_ID;
-    anchor.style.cssText =
-      "position:fixed;left:" +
-      (x - 12) +
-      "px;top:" +
-      (y - 12) +
-      "px;width:24px;height:24px;background:transparent;border:none;padding:0;margin:0;" +
-      "cursor:default;z-index:2147483647;";
-    document.body.appendChild(anchor);
-    LFRuntime.trackNode(anchor);
-  } else {
-    anchor.style.left = x - 12 + "px";
-    anchor.style.top = y - 12 + "px";
-  }
-}
-
-function removeCursorAnchor(): void {
-  const anchor = document.getElementById(CURSOR_ANCHOR_ID);
-  if (anchor && anchor.parentNode) anchor.parentNode.removeChild(anchor);
-}
-
 export function hidePanelHost(): void {
   const host = document.getElementById("lf-spoiler-dm-root");
   if (!host) return;
-  const r = host.getBoundingClientRect();
-  ensureCursorAnchor(Math.round(r.left + r.width / 2), Math.round(r.top + 20));
   if (hidePanelFrame !== null) cancelAnimationFrame(hidePanelFrame);
   savePanelVisibility(false);
   hidePanelFrame = requestAnimationFrame(() => {
@@ -617,7 +586,6 @@ export function showPanelHost(): void {
     cancelAnimationFrame(hidePanelFrame);
     hidePanelFrame = null;
   }
-  removeCursorAnchor();
   const host = document.getElementById("lf-spoiler-dm-root");
   if (host) {
     host.style.display = "";

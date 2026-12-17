@@ -102,71 +102,60 @@ function clampNonNegativeInt(value: number): number {
   return Math.max(0, Math.floor(value));
 }
 
-/** 将 default 配置解析为完整兜底配置。 */
-export function resolveDefaultProfile(defaultProfile: ProfileConfig): ResolvedProfile {
-  const base = createDefaultProfile();
-  const replaceMode: "hide" | "replace" =
-    defaultProfile.replaceMode === "hide" ? "hide" : "replace";
-  const replaceText =
-    replaceMode === "hide"
-      ? ""
-      : typeof defaultProfile.replaceText === "string"
-        ? defaultProfile.replaceText
-        : DEFAULT_REPLACE_TEXT;
-
-  const rawPrice = finiteNumber(defaultProfile.inputPricePerMillion);
-  const rawThreshold = finiteNumber(defaultProfile.hideThreshold);
-  const rawTimeout = finiteNumber(defaultProfile.requestTimeoutSeconds);
-  const rawBatch = finiteNumber(defaultProfile.batchSize);
-  const rawConcurrency = finiteNumber(defaultProfile.concurrency);
-  const rawWindow = finiteNumber(defaultProfile.dynamicWindowSeconds);
-
-  return {
-    id: DEFAULT_PROFILE_ID,
-    name: nonEmptyString(defaultProfile.name) ?? "default",
-    baseUrl: nonEmptyString(defaultProfile.baseUrl) ?? base.baseUrl!,
-    model: nonEmptyString(defaultProfile.model) ?? base.model!,
-    apiKey: nonEmptyString(defaultProfile.apiKey) ?? "",
-    authHeader: nonEmptyString(defaultProfile.authHeader) ?? "",
-    authPrefix: nonEmptyString(defaultProfile.authPrefix) ?? "",
-    extraHeaders: nonEmptyString(defaultProfile.extraHeaders) ?? "",
-    systemPrompt: nonEmptyString(defaultProfile.systemPrompt) ?? base.systemPrompt!,
-    question: nonEmptyString(defaultProfile.question) ?? base.question!,
-    hideThreshold:
-      rawThreshold !== null ? clampThreshold(rawThreshold) : DEFAULT_HIDE_THRESHOLD,
-    requestTimeoutSeconds:
-      rawTimeout !== null && rawTimeout > 0
-        ? clampTimeout(rawTimeout)
-        : DEFAULT_REQUEST_TIMEOUT_SECONDS,
-    batchSize:
-      rawBatch !== null && rawBatch > 0
-        ? clampCount(rawBatch, MAX_BATCH_SIZE)
-        : DEFAULT_BATCH_SIZE,
-    concurrency:
-      rawConcurrency !== null && rawConcurrency > 0
-        ? clampCount(rawConcurrency, MAX_CONCURRENCY)
-        : DEFAULT_CONCURRENCY,
-    replaceMode,
-    replaceText,
-    inputPricePerMillion: rawPrice !== null && rawPrice >= 0 ? rawPrice : null,
-    currency:
-      defaultProfile.currency === "CNY" || defaultProfile.currency === "USD"
-        ? defaultProfile.currency
-        : DEFAULT_CURRENCY,
-    dynamicWindowSeconds:
-      rawWindow !== null ? clampNonNegativeInt(rawWindow) : DEFAULT_DYNAMIC_WINDOW_SECONDS,
-    rules: Array.isArray(defaultProfile.rules) ? defaultProfile.rules : [],
-  };
+export function normalizeRequestTimeoutSeconds(value: unknown): number {
+  const seconds = finiteNumber(value);
+  return seconds !== null && seconds > 0
+    ? clampTimeout(seconds)
+    : DEFAULT_REQUEST_TIMEOUT_SECONDS;
 }
 
-/** 解析当前配置文件，留空字段按规则继承 default 配置。 */
-export function resolveProfile(
-  profile: ProfileConfig,
-  defaultProfile: ProfileConfig,
-): ResolvedProfile {
-  const resolvedDefault = resolveDefaultProfile(defaultProfile);
-  if (profile.id === DEFAULT_PROFILE_ID) return resolvedDefault;
+export function normalizeHideThreshold(value: unknown): number {
+  const threshold = finiteNumber(value);
+  return threshold !== null ? clampThreshold(threshold) : DEFAULT_HIDE_THRESHOLD;
+}
 
+export function normalizeBatchSize(value: unknown): number {
+  const count = finiteNumber(value);
+  return count !== null && count > 0
+    ? clampCount(count, MAX_BATCH_SIZE)
+    : DEFAULT_BATCH_SIZE;
+}
+
+export function normalizeConcurrency(value: unknown): number {
+  const count = finiteNumber(value);
+  return count !== null && count > 0
+    ? clampCount(count, MAX_CONCURRENCY)
+    : DEFAULT_CONCURRENCY;
+}
+
+const BASE_RESOLVED_DEFAULT: ResolvedProfile = {
+  id: DEFAULT_PROFILE_ID,
+  name: "default",
+  baseUrl: DEFAULT_BASE_URL,
+  model: DEFAULT_MODEL,
+  apiKey: "",
+  authHeader: "",
+  authPrefix: "",
+  extraHeaders: "",
+  systemPrompt: DEFAULT_SYSTEM_PROMPT,
+  question: DEFAULT_QUESTION,
+  hideThreshold: DEFAULT_HIDE_THRESHOLD,
+  requestTimeoutSeconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
+  batchSize: DEFAULT_BATCH_SIZE,
+  concurrency: DEFAULT_CONCURRENCY,
+  replaceMode: "replace",
+  replaceText: DEFAULT_REPLACE_TEXT,
+  inputPricePerMillion: null,
+  currency: DEFAULT_CURRENCY,
+  dynamicWindowSeconds: DEFAULT_DYNAMIC_WINDOW_SECONDS,
+  rules: [],
+};
+
+function resolveAgainstFallback(
+  profile: ProfileConfig,
+  fallback: ResolvedProfile,
+  isDefault: boolean,
+): ResolvedProfile {
   const rawPrice = finiteNumber(profile.inputPricePerMillion);
   const rawThreshold = finiteNumber(profile.hideThreshold);
   const rawTimeout = finiteNumber(profile.requestTimeoutSeconds);
@@ -176,56 +165,77 @@ export function resolveProfile(
 
   let replaceMode: "hide" | "replace";
   let replaceText: string;
-  if (profile.replaceMode === "hide") {
+  if (isDefault) {
+    replaceMode = profile.replaceMode === "hide" ? "hide" : "replace";
+    replaceText =
+      replaceMode === "hide"
+        ? ""
+        : typeof profile.replaceText === "string"
+          ? profile.replaceText
+          : DEFAULT_REPLACE_TEXT;
+  } else if (profile.replaceMode === "hide") {
     replaceMode = "hide";
     replaceText = "";
   } else if (profile.replaceMode === "replace") {
     replaceMode = "replace";
     replaceText = typeof profile.replaceText === "string" ? profile.replaceText : "";
   } else {
-    replaceMode = resolvedDefault.replaceMode;
-    replaceText = resolvedDefault.replaceText;
+    replaceMode = fallback.replaceMode;
+    replaceText = fallback.replaceText;
   }
 
   return {
-    id: profile.id,
-    name: nonEmptyString(profile.name) ?? profile.id,
-    baseUrl: nonEmptyString(profile.baseUrl) ?? resolvedDefault.baseUrl,
-    model: nonEmptyString(profile.model) ?? resolvedDefault.model,
-    apiKey: nonEmptyString(profile.apiKey) ?? resolvedDefault.apiKey,
-    authHeader: nonEmptyString(profile.authHeader) ?? resolvedDefault.authHeader,
-    authPrefix: nonEmptyString(profile.authPrefix) ?? resolvedDefault.authPrefix,
-    extraHeaders: nonEmptyString(profile.extraHeaders) ?? resolvedDefault.extraHeaders,
-    systemPrompt: nonEmptyString(profile.systemPrompt) ?? resolvedDefault.systemPrompt,
-    question: nonEmptyString(profile.question) ?? resolvedDefault.question,
+    id: isDefault ? DEFAULT_PROFILE_ID : profile.id,
+    name: nonEmptyString(profile.name) ?? (isDefault ? "default" : profile.id),
+    baseUrl: nonEmptyString(profile.baseUrl) ?? fallback.baseUrl,
+    model: nonEmptyString(profile.model) ?? fallback.model,
+    apiKey: nonEmptyString(profile.apiKey) ?? fallback.apiKey,
+    authHeader: nonEmptyString(profile.authHeader) ?? fallback.authHeader,
+    authPrefix: nonEmptyString(profile.authPrefix) ?? fallback.authPrefix,
+    extraHeaders: nonEmptyString(profile.extraHeaders) ?? fallback.extraHeaders,
+    systemPrompt: nonEmptyString(profile.systemPrompt) ?? fallback.systemPrompt,
+    question: nonEmptyString(profile.question) ?? fallback.question,
     hideThreshold:
-      rawThreshold !== null ? clampThreshold(rawThreshold) : resolvedDefault.hideThreshold,
+      rawThreshold !== null ? clampThreshold(rawThreshold) : fallback.hideThreshold,
     requestTimeoutSeconds:
       rawTimeout !== null && rawTimeout > 0
         ? clampTimeout(rawTimeout)
-        : resolvedDefault.requestTimeoutSeconds,
+        : fallback.requestTimeoutSeconds,
     batchSize:
       rawBatch !== null && rawBatch > 0
         ? clampCount(rawBatch, MAX_BATCH_SIZE)
-        : resolvedDefault.batchSize,
+        : fallback.batchSize,
     concurrency:
       rawConcurrency !== null && rawConcurrency > 0
         ? clampCount(rawConcurrency, MAX_CONCURRENCY)
-        : resolvedDefault.concurrency,
+        : fallback.concurrency,
     replaceMode,
     replaceText,
     inputPricePerMillion:
-      rawPrice !== null && rawPrice >= 0 ? rawPrice : resolvedDefault.inputPricePerMillion,
+      rawPrice !== null && rawPrice >= 0 ? rawPrice : fallback.inputPricePerMillion,
     currency:
       profile.currency === "CNY" || profile.currency === "USD"
         ? profile.currency
-        : resolvedDefault.currency,
+        : fallback.currency,
     dynamicWindowSeconds:
-      rawWindow !== null
-        ? clampNonNegativeInt(rawWindow)
-        : resolvedDefault.dynamicWindowSeconds,
+      rawWindow !== null ? clampNonNegativeInt(rawWindow) : fallback.dynamicWindowSeconds,
     rules: Array.isArray(profile.rules) ? profile.rules : [],
   };
+}
+
+/** 将 default 配置解析为完整兜底配置。 */
+export function resolveDefaultProfile(defaultProfile: ProfileConfig): ResolvedProfile {
+  return resolveAgainstFallback(defaultProfile, BASE_RESOLVED_DEFAULT, true);
+}
+
+/** 解析当前配置文件，留空字段按规则继承 default 配置。 */
+export function resolveProfile(
+  profile: ProfileConfig,
+  defaultProfile: ProfileConfig,
+): ResolvedProfile {
+  const resolvedDefault = resolveDefaultProfile(defaultProfile);
+  if (profile.id === DEFAULT_PROFILE_ID) return resolvedDefault;
+  return resolveAgainstFallback(profile, resolvedDefault, false);
 }
 
 export function ensureProfilesValid(profiles: ProfileConfig[]): ProfileConfig[] {

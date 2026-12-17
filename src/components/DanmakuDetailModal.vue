@@ -505,10 +505,6 @@ function badgeClass(item: DanmakuDecisionItem): string {
   background: #dcfce7;
   color: #16a34a;
 }
-.badge-ai-ok {
-  background: #f1f5f9;
-  color: #475569;
-}
 .badge-pending {
   background: #fef3c7;
   color: #d97706;

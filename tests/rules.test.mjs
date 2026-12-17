@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { charLength, evaluateRules, matchRule } from "../src/core/rules.ts";
+import {
+  charLength,
+  compileRules,
+  evaluateCompiledRules,
+  evaluateRules,
+  matchRule,
+} from "../src/core/rules.ts";
 
 test("charLength counts Unicode code points after trim", () => {
   assert.equal(charLength("  😀👍  "), 2);
@@ -105,4 +111,32 @@ test("matchRule handles g flag deterministically and ignores invalid regex", () 
     action: "force_hide",
   };
   assert.equal(matchRule("anything", invalidRule), false);
+});
+
+test("compileRules and evaluateCompiledRules match evaluateRules and skip invalid/disabled rules", () => {
+  const defaultRules = [
+    { id: "bad", enabled: true, type: "regex", pattern: "[unclosed", flags: "", action: "force_hide" },
+    { id: "off", enabled: false, type: "regex", pattern: "跳过", flags: "", action: "force_hide" },
+    { id: "d1", enabled: true, type: "regex", pattern: "^打卡$", flags: "i", action: "force_hide" },
+  ];
+  const activeRules = [
+    { id: "a1", enabled: true, type: "length", min: 1, max: 2, action: "force_show" },
+  ];
+  const compiledDef = compileRules(defaultRules);
+  const compiledAct = compileRules(activeRules);
+  assert.equal(compiledDef.length, 1);
+  assert.equal(compiledAct.length, 1);
+
+  assert.deepEqual(evaluateCompiledRules("打卡", compiledDef, compiledAct, false), {
+    action: "force_hide",
+    matchedRuleId: "d1",
+  });
+  assert.deepEqual(evaluateCompiledRules("哈哈", compiledDef, compiledAct, false), {
+    action: "force_show",
+    matchedRuleId: "a1",
+  });
+  assert.deepEqual(evaluateCompiledRules("跳过测试", compiledDef, compiledAct, false), {
+    action: "decide",
+    matchedRuleId: null,
+  });
 });

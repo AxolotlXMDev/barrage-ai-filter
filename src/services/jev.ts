@@ -3,6 +3,7 @@ import {
   DEFAULT_QUESTION,
   DEFAULT_SYSTEM_PROMPT,
 } from "../core/profiles";
+import { extensionHttpRequest } from "../extension/http";
 import {
   buildApiHeaders,
   normalizeBatchSize,
@@ -51,6 +52,7 @@ export function buildDecisionRequest(
 }
 
 const MAX_QUESTION_BYTES = 24_000;
+const MAX_BATCH_BYTES = 256_000;
 const encoder = new TextEncoder();
 
 export function createDecisionBatches(
@@ -61,20 +63,38 @@ export function createDecisionBatches(
 ): string[][] {
   const batches: string[][] = [];
   const limit = normalizeBatchSize(batchSize);
+  const resolvedState = normalizeTextField(systemPrompt, DEFAULT_SYSTEM_PROMPT);
+  const resolvedQuestion = normalizeTextField(question, DEFAULT_QUESTION);
+  const baseBytes = encoder.encode(
+    JSON.stringify(buildDecisionRequest([], resolvedState, resolvedQuestion)),
+  ).length;
+  const fixedEntryBytes =
+    encoder.encode(
+      JSON.stringify({
+        type: "noul",
+        instructions: { question: resolvedQuestion, danmaku: "" },
+      }),
+    ).length + 12; // 预留 ,"dm_999": 等键名与逗号开销
+
   let batch: string[] = [];
+  let batchBytes = baseBytes;
+
   for (const text of texts) {
-    if (
-      encoder.encode(
-        JSON.stringify(buildDecisionRequest([text], systemPrompt, question)),
-      ).length > MAX_QUESTION_BYTES
-    ) {
+    const textBytes = encoder.encode(JSON.stringify(text)).length;
+    const entryBytes = fixedEntryBytes + textBytes;
+    if (baseBytes + entryBytes > MAX_QUESTION_BYTES) {
       throw new Error("单条弹幕超过 Jev 输入预算，已停止分析，请检查弹幕源。");
     }
-    if (batch.length >= limit) {
+    if (
+      batch.length > 0 &&
+      (batch.length >= limit || batchBytes + entryBytes > MAX_BATCH_BYTES)
+    ) {
       batches.push(batch);
       batch = [];
+      batchBytes = baseBytes;
     }
     batch.push(text);
+    batchBytes += entryBytes;
   }
   if (batch.length) batches.push(batch);
   return batches;
@@ -216,14 +236,13 @@ export async function requestDecisions(
       checkAbort(controller.signal);
       requestCount++;
       const response = await abortable(
-        LFHttp.request(api.endpoint, {
+        extensionHttpRequest(api.endpoint, {
           method: "POST",
           headers,
           credentials: "omit",
           body,
           redirect: "error",
           signal: controller.signal,
-          throwOnHTTPError: false,
         }),
         controller.signal,
       );

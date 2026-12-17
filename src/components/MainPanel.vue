@@ -1,13 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { formatCost } from "../core/cost";
-import {
-  createDefaultProfile,
-  DEFAULT_PROFILE_ID,
-  resolveProfile,
-} from "../core/profiles";
 import type { VideoAnalysisRecord } from "../core/types";
 import { canonicalVideoUrl, exportVideoResultsToJson } from "../extension/video-cache";
+import { downloadJson } from "../services/download";
 import { runOnce, stop } from "../services/engine";
 import {
   hidePanelHost,
@@ -136,12 +132,10 @@ onUnmounted(() => {
 });
 
 const resolved = computed(() => {
-  const profiles = state.value.profiles;
-  const def =
-    profiles.find((p) => p.id === DEFAULT_PROFILE_ID) ?? createDefaultProfile();
-  const active =
-    profiles.find((p) => p.id === state.value.activeProfileId) ?? def;
-  return resolveProfile(active, def);
+  // 依赖 state.value 确保配置或当前选中项变更时重新读取缓存后的解析结果
+  void state.value.profiles;
+  void state.value.activeProfileId;
+  return store.getResolvedProfile();
 });
 const isAnalyzing = computed(() => state.value.phase === "analyzing");
 const isDone = computed(() => state.value.phase === "done");
@@ -192,14 +186,7 @@ function exportCurrentResult() {
     stats: state.value.stats,
     items: state.value.analysisItems,
   };
-  const json = exportVideoResultsToJson([record]);
-  const blob = new Blob([json], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `barrage-result-${state.value.cid}.json`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadJson(`barrage-result-${state.value.cid}.json`, exportVideoResultsToJson([record]));
 }
 </script>
 

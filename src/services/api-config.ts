@@ -7,6 +7,10 @@ import {
   DEFAULT_REQUEST_TIMEOUT_SECONDS,
   MAX_BATCH_SIZE,
   MAX_CONCURRENCY,
+  normalizeBatchSize,
+  normalizeConcurrency,
+  normalizeHideThreshold,
+  normalizeRequestTimeoutSeconds,
 } from "../core/profiles";
 
 export {
@@ -18,6 +22,10 @@ export {
   DEFAULT_REQUEST_TIMEOUT_SECONDS,
   MAX_BATCH_SIZE,
   MAX_CONCURRENCY,
+  normalizeBatchSize,
+  normalizeConcurrency,
+  normalizeHideThreshold,
+  normalizeRequestTimeoutSeconds,
 };
 
 export type ApiConnection = {
@@ -113,31 +121,4 @@ export function buildApiHeaders(config: JevApiConfig): Record<string, string> {
     }
   }
   return Object.fromEntries(headers.entries());
-}
-
-export function normalizeRequestTimeoutSeconds(value: unknown): number {
-  const seconds = Number(value);
-  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_REQUEST_TIMEOUT_SECONDS;
-  return Math.min(600, Math.max(1, Math.floor(seconds)));
-}
-
-export function normalizeHideThreshold(value: unknown): number {
-  if (value === "" || value === null || value === undefined) return DEFAULT_HIDE_THRESHOLD;
-  const threshold = Number(value);
-  return Number.isFinite(threshold) ? Math.min(1, Math.max(0, threshold)) : DEFAULT_HIDE_THRESHOLD;
-}
-
-export function normalizeBatchSize(value: unknown): number {
-  return normalizeCount(value, DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE);
-}
-
-export function normalizeConcurrency(value: unknown): number {
-  return normalizeCount(value, DEFAULT_CONCURRENCY, MAX_CONCURRENCY);
-}
-
-function normalizeCount(value: unknown, fallback: number, max: number): number {
-  const count = Number(value);
-  return Number.isFinite(count) && count > 0
-    ? Math.min(max, Math.max(1, Math.floor(count)))
-    : fallback;
 }

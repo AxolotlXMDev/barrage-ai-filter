@@ -38,6 +38,16 @@ let mockPlaybackTime = 0;
 globalThis.location = { href: "https://www.bilibili.com/video/BV1test001" };
 
 globalThis.chrome = {
+  storage: {
+    local: {
+      async get(key) {
+        return memStore.has(key) ? { [key]: memStore.get(key) } : {};
+      },
+      async set(obj) {
+        for (const [k, v] of Object.entries(obj)) memStore.set(k, v);
+      },
+    },
+  },
   runtime: {
     onMessage: {
       addListener(fn) {
@@ -45,43 +55,30 @@ globalThis.chrome = {
       },
     },
     async sendMessage(msg) {
+      if (msg.type === "lf-main-world") {
+        if (msg.operation === "read-playback-time") {
+          return { ok: true, result: { currentTime: mockPlaybackTime, duration: 120 } };
+        }
+        if (msg.operation === "control-playback" || msg.operation === "seek") {
+          return { ok: true, result: "ok" };
+        }
+        return {
+          ok: true,
+          result: {
+            cid: 9001,
+            aid: 8001,
+            title: "测试视频",
+            cover: "",
+            danmakuCount: "4",
+            duration: 120,
+            upName: "测试UP",
+          },
+        };
+      }
       return new Promise((resolve) => {
         messageListener(msg, {}, resolve);
       });
     },
-  },
-};
-
-globalThis.LFStore = {
-  async get(key, fallback) {
-    return memStore.has(key) ? memStore.get(key) : fallback;
-  },
-  async set(key, value) {
-    memStore.set(key, value);
-  },
-};
-
-globalThis.LFRuntime = {
-  liveDebug: false,
-  print() {},
-  mountHot() {},
-  trackNode() {},
-  async runInMainWorld(_fn, opts) {
-    const args = opts?.args ?? [];
-    if (args[0] === "__playback_time__") {
-      return { currentTime: mockPlaybackTime, duration: 120 };
-    }
-    if (typeof args[0] === "string") return "ok";
-    if (typeof args[0] === "number") return "ok";
-    return {
-      cid: 9001,
-      aid: 8001,
-      title: "测试视频",
-      cover: "",
-      danmakuCount: "4",
-      duration: 120,
-      upName: "测试UP",
-    };
   },
 };
 
@@ -96,39 +93,38 @@ globalThis.fetch = async (url) => {
 let aiCalls = 0;
 let lastAiTexts = [];
 let lastAiBody = null;
-globalThis.LFHttp = {
-  async request(_url, init) {
-    aiCalls++;
-    const body = JSON.parse(init.body);
-    lastAiBody = body;
-    const entries = Object.entries(body.questions);
-    lastAiTexts = entries.map(([, q]) => q.instructions.danmaku);
-    const answers = Object.fromEntries(
-      entries.map(([k, q]) => [
-        k,
-        {
-          type: "noul",
-          noul: q.instructions.danmaku.includes("剧透") ? 0.92 : 0.1,
-        },
-      ]),
-    );
-    return {
-      status: 200,
-      statusText: "OK",
-      ok: true,
-      headers: {},
-      async text() {
-        return JSON.stringify({
-          model: body.model,
-          answers,
-          usage: { input_tokens: 100, cost: 0.001 },
-        });
-      },
-    };
-  },
-};
 
 await import("../src/extension/background.ts");
+const { setHttpRequester } = await import("../src/extension/http.ts");
+setHttpRequester(async (_url, init) => {
+  aiCalls++;
+  const body = JSON.parse(init.body);
+  lastAiBody = body;
+  const entries = Object.entries(body.questions);
+  lastAiTexts = entries.map(([, q]) => q.instructions.danmaku);
+  const answers = Object.fromEntries(
+    entries.map(([k, q]) => [
+      k,
+      {
+        type: "noul",
+        noul: q.instructions.danmaku.includes("剧透") ? 0.92 : 0.1,
+      },
+    ]),
+  );
+  return {
+    status: 200,
+    statusText: "OK",
+    ok: true,
+    headers: {},
+    async text() {
+      return JSON.stringify({
+        model: body.model,
+        answers,
+        usage: { input_tokens: 100, cost: 0.001 },
+      });
+    },
+  };
+});
 const { clearVideoCache, getVideoCache } = await import("../src/extension/video-cache.ts");
 const { store } = await import("../src/services/state.ts");
 const { analyzeEpisode, selectDynamicWindowTargets, stop } = await import("../src/services/engine.ts");
@@ -324,4 +320,72 @@ test("analyzeEpisode interpolates prompt template variables into Jev request", a
   assert.equal(res.ok, true);
   assert.equal(lastAiBody?.state, "视频：测试视频；UP：测试UP");
   assert.equal(lastAiBody?.questions?.dm_0?.instructions?.question, "在《测试视频》中是否剧透？");
+});
+
+test("incomplete dynamic cache switched to full-episode mode finishes remaining pending items", async () => {
+  await clearVideoCache();
+  aiCalls = 0;
+  mockPlaybackTime = 0;
+  segData = [
+    { text: "开头弹幕", progressMs: 5000 },
+    { text: "中段剧透", progressMs: 45000 },
+    { text: "结尾弹幕", progressMs: 90000 },
+  ];
+
+  // 先用动态窗口模式产生不完整缓存
+  const def = createDefaultProfile();
+  def.apiKey = "sk-test";
+  def.dynamicWindowSeconds = 30;
+  await store.saveSettings({ profiles: [def], activeProfileId: "default", mode: "manual" });
+  const partialRes = await analyzeEpisode({ mode: "manual", force: true });
+  assert.equal(partialRes.ok, true);
+  assert.equal(aiCalls, 1);
+  assert.equal(store.get().analysisComplete, false);
+  stop(false);
+
+  // 切回全集模式（dynamicWindowSeconds = 0）且不强制重跑：应补齐剩余 pending，而非直接返回半成品
+  def.dynamicWindowSeconds = 0;
+  await store.saveSettings({ profiles: [def], activeProfileId: "default", mode: "manual" });
+  const fullRes = await analyzeEpisode({ mode: "manual", force: false });
+  assert.equal(fullRes.ok, true);
+  assert.equal(aiCalls, 2);
+  // 已分析的“开头弹幕”不应重复发给 AI，只发剩余两条
+  assert.deepEqual(lastAiTexts.sort(), ["中段剧透", "结尾弹幕"]);
+  assert.equal(store.get().analysisComplete, true);
+  assert.equal(store.get().analysisItems.every((i) => i.source !== "pending"), true);
+
+  const cached = await getVideoCache(9001);
+  assert.equal(cached?.complete, true);
+  assert.equal(cached?.items.length, 3);
+});
+
+test("incomplete dynamic cache resumes window at new playback time without losing prior decisions", async () => {
+  await clearVideoCache();
+  aiCalls = 0;
+  mockPlaybackTime = 0;
+  segData = [
+    { text: "开头弹幕", progressMs: 5000 },
+    { text: "中段剧透", progressMs: 45000 },
+    { text: "结尾弹幕", progressMs: 90000 },
+  ];
+
+  const def = createDefaultProfile();
+  def.apiKey = "sk-test";
+  def.dynamicWindowSeconds = 30;
+  await store.saveSettings({ profiles: [def], activeProfileId: "default", mode: "manual" });
+  await analyzeEpisode({ mode: "manual", force: true });
+  assert.equal(aiCalls, 1);
+  stop(false);
+
+  // 播放进度跳到 40s，再次触发 analyzeEpisode(force=false)：复用缓存并只分析 [38s, 70s]
+  mockPlaybackTime = 40;
+  const resumed = await analyzeEpisode({ mode: "manual", force: false });
+  assert.equal(resumed.ok, true);
+  assert.equal(aiCalls, 2);
+  assert.deepEqual(lastAiTexts, ["中段剧透"]);
+  const items = store.get().analysisItems;
+  assert.equal(items[0].source, "ai");
+  assert.equal(items[1].source, "ai");
+  assert.equal(items[2].source, "pending");
+  stop(false);
 });

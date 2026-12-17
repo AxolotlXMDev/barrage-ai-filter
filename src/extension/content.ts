@@ -1,4 +1,3 @@
-import "./runtime";
 import { createApp } from "vue";
 import MainPanel from "../components/MainPanel.vue";
 import { analyzeEpisode, restoreLastVideo, runOnce, stop } from "../services/engine";
@@ -14,6 +13,29 @@ import { videoNavigationKey } from "./video-cache";
 
 const HOST_ID = "lf-spoiler-dm-root";
 const TOGGLE_ID = "lf-spoiler-dm-toggle";
+const TOGGLE_STYLE_ID = "lf-spoiler-dm-toggle-style";
+
+const TOGGLE_CSS = `
+.lf-dm-toggle-tip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background-color: rgb(35, 37, 39);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 6px 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s;
+  z-index: 999999;
+}
+#${TOGGLE_ID}:hover { color: #00a1d6 !important; }
+#${TOGGLE_ID}:hover .lf-dm-toggle-tip { opacity: 1; }
+`;
 
 function cleanVideoKey(url: string): string {
   if (!url) return "";
@@ -83,90 +105,100 @@ function refreshVideoInfo(
   });
 }
 
+function ensureToggleStyle(): void {
+  if (document.getElementById(TOGGLE_STYLE_ID)) return;
+  const root = document.head || document.documentElement;
+  if (!root) return;
+  const style = document.createElement("style");
+  style.id = TOGGLE_STYLE_ID;
+  style.textContent = TOGGLE_CSS;
+  root.appendChild(style);
+}
+
 async function bootstrap() {
   await store.loadSettings();
   const panelVisible = await loadPanelVisibility();
 
-  LFRuntime.mountHot("barrage-ai-filter-main", ({ onDispose }) => {
-    if (!document.getElementById(HOST_ID)) {
-      const host = document.createElement("div");
-      host.id = HOST_ID;
-      host.style.cssText =
-        "position:fixed;top:110px;right:16px;z-index:2147483640;" +
-        (panelVisible ? "" : "display:none;");
-      document.body.appendChild(host);
-      LFRuntime.trackNode(host);
+  const disposeCallbacks: Array<() => void> = [];
+  const onDispose = (cb: () => void) => disposeCallbacks.push(cb);
+  let disposed = false;
+  const disposeAll = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const cb of disposeCallbacks.splice(0).reverse()) {
+      try {
+        cb();
+      } catch (error) {
+        console.error("[弹幕 AI 过滤器] 清理失败", error);
+      }
     }
+  };
+  window.addEventListener("pagehide", disposeAll, { once: true });
 
-    function ensureToggleIntoDmRoot() {
-      if (document.getElementById(TOGGLE_ID)) return;
-      const dmSetting = document.querySelector(".bpx-player-dm-setting");
-      const dmRoot = dmSetting && dmSetting.parentElement;
-      if (!dmRoot || !dmSetting) return;
-      const toggle = document.createElement("button");
-      toggle.id = TOGGLE_ID;
-      toggle.removeAttribute("title");
-      toggle.style.cssText =
-        "display:inline-flex;align-items:center;justify-content:center;" +
-        "width:24px;height:24px;margin-right:16px;flex:0 0 auto;position:relative;" +
-        "background:transparent;border:none;color:#61666d;cursor:pointer;" +
-        "padding:0;transition:color .15s;";
-      toggle.innerHTML =
-        '<svg width="25" height="25" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">' +
-        '<circle cx="12" cy="4.6" r="1.4" fill="currentColor"/>' +
-        '<rect x="10.8" y="5.8" width="2.4" height="2.4" fill="currentColor"/>' +
-        '<rect x="5.5" y="8" width="13" height="10.5" rx="3.5" fill="currentColor"/>' +
-        '<rect x="8.6" y="11.2" width="3.2" height="3.2" rx="1" fill="#fff"/>' +
-        '<rect x="12.2" y="11.2" width="3.2" height="3.2" rx="1" fill="#fff"/>' +
-        '<circle cx="9.6" cy="15.4" r="0.9" fill="currentColor"/>' +
-        '<circle cx="14.4" cy="15.4" r="0.9" fill="currentColor"/>' +
-        '<rect x="7" y="18.5" width="2" height="2.2" rx="0.6" fill="currentColor"/>' +
-        '<rect x="15" y="18.5" width="2" height="2.2" rx="0.6" fill="currentColor"/>' +
-        "</svg>" +
-        '<div class="lf-dm-toggle-tip">弹幕 AI 过滤器</div>' +
-        "<style>" +
-        ".lf-dm-toggle-tip{" +
-        "position:absolute;bottom:calc(100% + 6px);left:50%;transform:translateX(-50%);" +
-        "background-color:rgb(35,37,39);color:#fff;font-size:12px;line-height:1.5;" +
-        "padding:6px 10px;border-radius:6px;white-space:nowrap;opacity:0;" +
-        "pointer-events:none;transition:opacity .18s;z-index:999999;}" +
-        `#${TOGGLE_ID}:hover{color:#00a1d6;}` +
-        `#${TOGGLE_ID}:hover .lf-dm-toggle-tip{opacity:1;}` +
-        "</style>";
-      toggle.addEventListener("mouseenter", () => {
-        toggle.style.color = "#00a1d6";
-      });
-      toggle.addEventListener("mouseleave", () => {
-        toggle.style.color = "#61666d";
-      });
-      toggle.addEventListener("click", () => {
-        const host = document.getElementById(HOST_ID);
-        if (!host) return;
-        const isHidden =
-          host.style.display === "none" || getComputedStyle(host).display === "none";
-        if (isHidden) showPanelHost();
-        else hidePanelHost();
-      });
-      dmSetting.insertAdjacentElement("afterend", toggle);
-      LFRuntime.trackNode(toggle);
-    }
+  if (!document.getElementById(HOST_ID)) {
+    const host = document.createElement("div");
+    host.id = HOST_ID;
+    host.style.cssText =
+      "position:fixed;top:110px;right:16px;z-index:2147483640;" +
+      (panelVisible ? "" : "display:none;");
+    document.body.appendChild(host);
+    onDispose(() => host.remove());
+  }
 
-    ensureToggleIntoDmRoot();
-    const dmRootTimer = setInterval(ensureToggleIntoDmRoot, 500);
-    onDispose(() => clearInterval(dmRootTimer));
+  ensureToggleStyle();
+  onDispose(() => document.getElementById(TOGGLE_STYLE_ID)?.remove());
 
-    const app = createApp(MainPanel);
-    app.mount(`#${HOST_ID}`);
-    onDispose(() => {
-      app.unmount();
-      const t = document.getElementById(TOGGLE_ID);
-      if (t && t.parentNode) t.parentNode.removeChild(t);
+  function ensureToggleIntoDmRoot() {
+    if (document.getElementById(TOGGLE_ID)) return;
+    const dmSetting = document.querySelector(".bpx-player-dm-setting");
+    const dmRoot = dmSetting && dmSetting.parentElement;
+    if (!dmRoot || !dmSetting) return;
+    const toggle = document.createElement("button");
+    toggle.id = TOGGLE_ID;
+    toggle.removeAttribute("title");
+    toggle.style.cssText =
+      "display:inline-flex;align-items:center;justify-content:center;" +
+      "width:24px;height:24px;margin-right:16px;flex:0 0 auto;position:relative;" +
+      "background:transparent;border:none;color:#61666d;cursor:pointer;" +
+      "padding:0;transition:color .15s;";
+    toggle.innerHTML =
+      '<svg width="25" height="25" viewBox="0 0 24 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg">' +
+      '<circle cx="12" cy="4.6" r="1.4" fill="currentColor"/>' +
+      '<rect x="10.8" y="5.8" width="2.4" height="2.4" fill="currentColor"/>' +
+      '<rect x="5.5" y="8" width="13" height="10.5" rx="3.5" fill="currentColor"/>' +
+      '<rect x="8.6" y="11.2" width="3.2" height="3.2" rx="1" fill="#fff"/>' +
+      '<rect x="12.2" y="11.2" width="3.2" height="3.2" rx="1" fill="#fff"/>' +
+      '<circle cx="9.6" cy="15.4" r="0.9" fill="currentColor"/>' +
+      '<circle cx="14.4" cy="15.4" r="0.9" fill="currentColor"/>' +
+      '<rect x="7" y="18.5" width="2" height="2.2" rx="0.6" fill="currentColor"/>' +
+      '<rect x="15" y="18.5" width="2" height="2.2" rx="0.6" fill="currentColor"/>' +
+      "</svg>" +
+      '<div class="lf-dm-toggle-tip">弹幕 AI 过滤器</div>';
+    toggle.addEventListener("click", () => {
+      const host = document.getElementById(HOST_ID);
+      if (!host) return;
+      const isHidden =
+        host.style.display === "none" || getComputedStyle(host).display === "none";
+      if (isHidden) showPanelHost();
+      else hidePanelHost();
     });
+    dmSetting.insertAdjacentElement("afterend", toggle);
+  }
 
-    const unsubInterceptor = registerInterceptor();
-    onDispose(() => {
-      if (typeof unsubInterceptor === "function") unsubInterceptor();
-    });
+  ensureToggleIntoDmRoot();
+  const dmRootTimer = setInterval(ensureToggleIntoDmRoot, 500);
+  onDispose(() => clearInterval(dmRootTimer));
+
+  const app = createApp(MainPanel);
+  app.mount(`#${HOST_ID}`);
+  onDispose(() => {
+    app.unmount();
+    document.getElementById(TOGGLE_ID)?.remove();
+  });
+
+  const unsubInterceptor = registerInterceptor();
+  onDispose(() => {
+    if (typeof unsubInterceptor === "function") unsubInterceptor();
   });
 
   let lastVideoKey = cleanVideoKey(location.href);
@@ -186,19 +218,8 @@ async function bootstrap() {
     }
   }
 
-  const origPush = history.pushState;
-  const origReplace = history.replaceState;
-  history.pushState = function (...args) {
-    const r = origPush.apply(this, args);
-    watchUrlChange();
-    return r;
-  };
-  history.replaceState = function (...args) {
-    const r = origReplace.apply(this, args);
-    watchUrlChange();
-    return r;
-  };
-  setInterval(watchUrlChange, 500);
+  const urlTimer = setInterval(watchUrlChange, 500);
+  onDispose(() => clearInterval(urlTimer));
 
   const ready = await refreshVideoInfo();
   if (ready && shouldAutoRun()) {

@@ -108,10 +108,10 @@ function unhideDanmakuNode(dmNode: Element): void {
 }
 
 /** 处理一个弹幕节点:按当前策略隐藏整条弹幕或改写其文本 */
-export function processDanmakuNode(node: Element): void {
+export function processDanmakuNode(node: Element, cachedPolicy?: MaskPolicy): void {
   const dmNode = resolveDanmakuNode(node);
   const target = pickTextTarget(dmNode);
-  const policy = getMaskPolicy();
+  const policy = cachedPolicy ?? getMaskPolicy();
   const known = replacedNodes.get(target);
 
   if (known) {
@@ -171,20 +171,29 @@ export function restoreAllMasked(): void {
 
 /** 双向同步：提高阈值会恢复原文/取消隐藏，降低阈值会屏蔽当前可见弹幕。 */
 export function applyAllMasked(): void {
-  ensureHiddenStyle();
+  const state = store.get();
+  const hasActiveMasks = state.interceptEnabled && state.filteredDm.length > 0;
+  if (!hasActiveMasks && hiddenNodes.size === 0 && replacedNodes.size === 0) {
+    return;
+  }
+  const policy = getMaskPolicy();
+  if (hasActiveMasks && policy.mode === "hide") {
+    ensureHiddenStyle();
+  }
   for (const [target, saved] of Array.from(replacedNodes.entries())) {
     if (!target.isConnected) {
       replacedNodes.delete(target);
       if (!saved.dmNode.isConnected) hiddenNodes.delete(saved.dmNode);
     } else {
-      processDanmakuNode(saved.dmNode);
+      processDanmakuNode(saved.dmNode, policy);
     }
   }
   for (const dmNode of Array.from(hiddenNodes)) {
     if (!dmNode.isConnected) hiddenNodes.delete(dmNode);
-    else processDanmakuNode(dmNode);
+    else processDanmakuNode(dmNode, policy);
   }
-  for (const node of collectDmNodes()) processDanmakuNode(node);
+  if (!hasActiveMasks) return;
+  for (const node of collectDmNodes()) processDanmakuNode(node, policy);
 }
 
 /** 从容器收集所有弹幕条目节点 */
@@ -250,20 +259,30 @@ export function registerInterceptor(): () => void {
       for (const container of document.querySelectorAll(sel)) {
         const obs = new MutationObserver((mutations) => {
           if (!active) return;
+          const state = store.get();
+          const hasActiveMasks = state.interceptEnabled && state.filteredDm.length > 0;
+          if (!hasActiveMasks && hiddenNodes.size === 0 && replacedNodes.size === 0) {
+            return;
+          }
+          const policy = getMaskPolicy();
           for (const m of mutations) {
             if (m.type === "characterData") {
-              if (m.target.parentElement) processDanmakuNode(m.target.parentElement);
+              if (m.target.parentElement) processDanmakuNode(m.target.parentElement, policy);
               continue;
             }
             for (const added of m.addedNodes) {
               if (added instanceof Element) {
-                processDanmakuNode(added);
+                processDanmakuNode(added, policy);
+                if (typeof added.querySelectorAll === "function") {
+                  for (const child of added.querySelectorAll(ITEM_SELECTOR)) {
+                    processDanmakuNode(child, policy);
+                  }
+                }
               } else if (m.target instanceof Element) {
-                processDanmakuNode(m.target);
+                processDanmakuNode(m.target, policy);
               }
             }
           }
-          sweep();
         });
         obs.observe(container, { childList: true, subtree: true, characterData: true });
         observers.push(obs);

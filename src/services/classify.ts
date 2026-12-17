@@ -1,7 +1,7 @@
 import { finalizeStats } from "../core/cost";
 import { DEFAULT_PROFILE_ID } from "../core/profiles";
 import { applyPromptVariables, type PromptVideoContext } from "../core/prompt-vars";
-import { evaluateRules } from "../core/rules";
+import { compileRules, evaluateCompiledRules } from "../core/rules";
 import type {
   AnalysisStats,
   DanmakuDecisionItem,
@@ -68,6 +68,8 @@ export async function classifyDanmakuBatch(
   const decisions = new Map<string, DecisionEntry>();
   const aiTexts: string[] = [];
   const isDefault = profile.id === DEFAULT_PROFILE_ID;
+  const compiledDefaultRules = compileRules(defaultRules);
+  const compiledActiveRules = isDefault ? [] : compileRules(profile.rules);
   let ruleHiddenCount = 0;
   let ruleShownCount = 0;
   let immediateDone = 0;
@@ -90,7 +92,12 @@ export async function classifyDanmakuBatch(
       continue;
     }
 
-    const ruleRes = evaluateRules(text, defaultRules, profile.rules, isDefault);
+    const ruleRes = evaluateCompiledRules(
+      text,
+      compiledDefaultRules,
+      compiledActiveRules,
+      isDefault,
+    );
     if (ruleRes.action === "force_hide") {
       const dec: DecisionEntry = { source: "rule-hide" };
       decisions.set(text, dec);

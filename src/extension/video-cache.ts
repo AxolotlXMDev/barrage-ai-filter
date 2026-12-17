@@ -95,6 +95,31 @@ export function validVideoRecord(value: unknown): value is VideoAnalysisRecord {
   );
 }
 
+export function validVideoSummary(value: unknown): value is VideoCacheSummary {
+  const s = value as VideoCacheSummary | null;
+  return (
+    !!s &&
+    Number.isSafeInteger(s.cid) &&
+    s.cid > 0 &&
+    typeof s.aid === "number" &&
+    Number.isFinite(s.aid) &&
+    typeof s.url === "string" &&
+    typeof s.title === "string" &&
+    typeof s.duration === "number" &&
+    Number.isFinite(s.duration) &&
+    s.duration >= 0 &&
+    typeof s.profileId === "string" &&
+    typeof s.profileName === "string" &&
+    typeof s.analyzedAt === "number" &&
+    Number.isFinite(s.analyzedAt) &&
+    typeof s.complete === "boolean" &&
+    typeof s.totalItems === "number" &&
+    Number.isFinite(s.totalItems) &&
+    s.totalItems >= 0 &&
+    validStats(s.stats)
+  );
+}
+
 export function toVideoCacheSummary(record: VideoAnalysisRecord): VideoCacheSummary {
   return {
     cid: record.cid,
@@ -120,20 +145,14 @@ export async function getVideoCache(cid: number): Promise<VideoAnalysisRecord | 
   const payload = checked<VideoCacheGetPayload>(
     await chrome.runtime.sendMessage({ type: "video-cache-get", cid }),
   );
-  return validVideoRecord(payload.record) ? payload.record : null;
+  return payload.record;
 }
 
 export async function putVideoCache(record: VideoAnalysisRecord): Promise<void> {
-  if (!validVideoRecord(record)) throw new Error("视频分析结果无效");
   checked(await chrome.runtime.sendMessage({ type: "video-cache-put", record }));
 }
 
 export async function bulkPutVideoCache(records: VideoAnalysisRecord[]): Promise<number> {
-  for (const record of records) {
-    if (!validVideoRecord(record)) {
-      throw new Error(`视频记录 (cid=${(record as { cid?: unknown })?.cid}) 格式无效`);
-    }
-  }
   const payload = checked<{ ok: true; count: number }>(
     await chrome.runtime.sendMessage({ type: "video-cache-bulk-put", records }),
   );

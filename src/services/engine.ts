@@ -23,11 +23,63 @@ let currentAbort: AbortController | null = null;
 let currentRunId = 0;
 let windowTimer: ReturnType<typeof setInterval> | null = null;
 
+type StatsAccumulator = {
+  requestCount: number;
+  retryCount: number;
+  inputTokens: number;
+  apiCostUsd: number | null;
+  hasApiBatch: boolean;
+};
+
+type WindowContext = {
+  runId: number;
+  cid: number;
+  aid: number;
+  url: string;
+  title: string;
+  duration: number;
+  sourceComplete: boolean;
+  profile: ResolvedProfile;
+  signal: AbortSignal;
+};
+
 function clearWindowTimer(): void {
   if (windowTimer !== null) {
     clearInterval(windowTimer);
     windowTimer = null;
   }
+}
+
+function accFromStats(stats?: AnalysisStats): StatsAccumulator {
+  if (!stats) {
+    return {
+      requestCount: 0,
+      retryCount: 0,
+      inputTokens: 0,
+      apiCostUsd: null,
+      hasApiBatch: false,
+    };
+  }
+  return {
+    requestCount: stats.requestCount,
+    retryCount: stats.retryCount,
+    inputTokens: stats.inputTokens,
+    apiCostUsd: stats.apiCostUsd,
+    hasApiBatch: stats.requestCount > 0,
+  };
+}
+
+function buildDecisionsMap(items: DanmakuDecisionItem[]): Map<string, DecisionEntry> {
+  const decisions = new Map<string, DecisionEntry>();
+  for (const item of items) {
+    if (item.source !== "pending") {
+      decisions.set(item.text.trim(), {
+        source: item.source,
+        probability: item.probability,
+      });
+    }
+  }
+  return decisions;
 }
 
 function applyRecordToStore(record: VideoAnalysisRecord): void {
@@ -38,7 +90,6 @@ function applyRecordToStore(record: VideoAnalysisRecord): void {
     analyzedAt: record.analyzedAt,
     analysisComplete: record.complete,
     duration: store.get().duration || record.duration,
-    handledEp: String(record.cid),
     phase: "done",
     errorMsg: "",
   });
@@ -75,16 +126,10 @@ async function fetchAllDanmaku(cid: number, aid: number, signal: AbortSignal) {
 }
 
 function mergeStats(
-  prev: {
-    requestCount: number;
-    retryCount: number;
-    inputTokens: number;
-    apiCostUsd: number | null;
-    hasApiBatch: boolean;
-  },
+  prev: StatsAccumulator,
   delta: AnalysisStats,
   profile: ResolvedProfile,
-) {
+): { acc: StatsAccumulator; stats: AnalysisStats } {
   const requestCount = prev.requestCount + delta.requestCount;
   const retryCount = prev.retryCount + delta.retryCount;
   const inputTokens = prev.inputTokens + delta.inputTokens;
@@ -160,30 +205,157 @@ export function selectDynamicWindowTargets(
   return { winStart, winEnd, targetIndices, targetInputs };
 }
 
-function startDynamicWindowScheduler(opts: {
-  runId: number;
-  cid: number;
-  aid: number;
-  url: string;
-  title: string;
+function selectRangeTargets(
+  items: DanmakuDecisionItem[],
+  winStart: number,
+  winEnd: number,
+): {
+  winStart: number;
+  winEnd: number;
+  targetIndices: number[];
+  targetInputs: { text: string; time: number }[];
+} {
+  const targetIndices: number[] = [];
+  const targetInputs: { text: string; time: number }[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item.source === "pending" && item.time >= winStart && item.time <= winEnd) {
+      targetIndices.push(i);
+      targetInputs.push({ text: item.text, time: item.time });
+    }
+  }
+  return { winStart, winEnd, targetIndices, targetInputs };
+}
+
+/**
+ * 统一执行一次窗口决策批次：分类目标弹幕 → 回填决策 → 合并统计 → 刷新 Store 与缓存。
+ * 首窗分析与后续动态窗口推进复用同一实现。
+ */
+async function executeWindowPass(opts: {
+  ctx: WindowContext;
+  items: DanmakuDecisionItem[];
+  targetIndices: number[];
+  targetInputs: { text: string; time: number }[];
+  winStart: number;
+  winEnd: number;
   duration: number;
-  sourceComplete: boolean;
-  profile: ResolvedProfile;
-  signal: AbortSignal;
-  initialAcc: {
-    requestCount: number;
-    retryCount: number;
-    inputTokens: number;
-    apiCostUsd: number | null;
-    hasApiBatch: boolean;
+  acc: StatsAccumulator;
+  decisions: Map<string, DecisionEntry>;
+  isInitial?: boolean;
+}): Promise<{
+  items: DanmakuDecisionItem[];
+  acc: StatsAccumulator;
+  stats: AnalysisStats;
+  allComplete: boolean;
+}> {
+  const { ctx, targetIndices, targetInputs, winStart, winEnd, duration, decisions, isInitial } =
+    opts;
+  const defaultRules = store.getDefaultProfile().rules;
+  const retryPrefix = isInitial ? "首窗批次" : "窗口批次";
+
+  const result = await classifyDanmakuBatch(targetInputs, ctx.profile, defaultRules, {
+    signal: ctx.signal,
+    existingDecisions: decisions,
+    onRetry: (batchIndex, { attempt, delayMs, status }) => {
+      if (ctx.runId === currentRunId) {
+        store.pushLog(
+          `${retryPrefix} #${batchIndex} HTTP ${status}，等待 ${(delayMs / 1000).toFixed(1)} 秒后重试（${attempt}/2）`,
+        );
+      }
+    },
+  });
+  checkAbort(ctx.signal);
+  if (ctx.runId !== currentRunId) throw new DOMException("已停止", "AbortError");
+
+  for (const [k, v] of result.decisions) {
+    decisions.set(k, v);
+  }
+
+  const nextItems = [...opts.items];
+  for (const idx of targetIndices) {
+    const orig = nextItems[idx];
+    const dec = result.decisions.get(orig.text.trim());
+    if (dec) {
+      nextItems[idx] = { text: orig.text, time: orig.time, ...dec };
+    }
+  }
+
+  const merged = mergeStats(opts.acc, result.stats, ctx.profile);
+  const allComplete =
+    ctx.sourceComplete && !nextItems.some((item) => item.source === "pending");
+  const now = Date.now();
+  const effectiveDuration = duration || ctx.duration;
+
+  store.patch({
+    analysisItems: nextItems,
+    stats: merged.stats,
+    analyzedProfileName: ctx.profile.name,
+    analyzedAt: now,
+    analysisComplete: allComplete,
+    duration: effectiveDuration,
+    phase: "done",
+    errorMsg: "",
+  });
+
+  if (isInitial) {
+    store.pushLog(
+      `首窗 [${Math.floor(winStart)}s~${Math.ceil(winEnd)}s] 完成：处理 ${targetInputs.length}/${nextItems.length} 条，` +
+        `请求 ${result.stats.requestCount} 次，费用 ${formatCost(result.stats)}`,
+    );
+  } else if (
+    result.stats.requestCount > 0 ||
+    result.ruleHiddenCount > 0 ||
+    result.ruleShownCount > 0
+  ) {
+    store.pushLog(
+      `动态窗口 [${Math.floor(winStart)}s~${Math.ceil(winEnd)}s]：处理 ${targetInputs.length} 条` +
+        (result.stats.requestCount > 0
+          ? `，请求 ${result.stats.requestCount} 次，输入 ${result.stats.inputTokens} tokens`
+          : "（全部命中规则或已缓存）"),
+    );
+  }
+
+  if (ctx.sourceComplete) {
+    const record: VideoAnalysisRecord = {
+      version: 2,
+      cid: ctx.cid,
+      aid: ctx.aid,
+      url: canonicalVideoUrl(ctx.url),
+      title: ctx.title,
+      duration: effectiveDuration,
+      profileId: ctx.profile.id,
+      profileName: ctx.profile.name,
+      analyzedAt: now,
+      complete: allComplete,
+      stats: merged.stats,
+      items: nextItems,
+    };
+    await putVideoCache(record).catch(() => undefined);
+  }
+
+  if (allComplete && !isInitial) {
+    store.pushLog(
+      `全集动态决策完成：总请求 ${merged.stats.requestCount} 次，费用 ${formatCost(merged.stats)}`,
+    );
+  }
+
+  return {
+    items: nextItems,
+    acc: merged.acc,
+    stats: merged.stats,
+    allComplete,
   };
+}
+
+function startDynamicWindowScheduler(opts: WindowContext & {
+  initialAcc: StatsAccumulator;
   initialDecisions: Map<string, DecisionEntry>;
   immediate?: boolean;
 }): void {
   clearWindowTimer();
   let busy = false;
   let retryAfter = 0;
-  let acc = { ...opts.initialAcc };
+  let acc: StatsAccumulator = { ...opts.initialAcc };
   const decisions = new Map<string, DecisionEntry>(opts.initialDecisions);
 
   const runWindowPass = async (): Promise<void> => {
@@ -205,86 +377,21 @@ function startDynamicWindowScheduler(opts: {
         opts.profile.dynamicWindowSeconds,
       );
       if (!selection) return;
-      const { winStart, winEnd, targetIndices, targetInputs } = selection;
 
-      const defaultRules = store.getDefaultProfile().rules;
-      const result = await classifyDanmakuBatch(targetInputs, opts.profile, defaultRules, {
-        signal: opts.signal,
-        existingDecisions: decisions,
-        onRetry: (batchIndex, { attempt, delayMs, status }) => {
-          if (opts.runId === currentRunId) {
-            store.pushLog(
-              `窗口批次 #${batchIndex} HTTP ${status}，等待 ${(delayMs / 1000).toFixed(1)} 秒后重试（${attempt}/2）`,
-            );
-          }
-        },
+      const passResult = await executeWindowPass({
+        ctx: opts,
+        items: store.get().analysisItems,
+        targetIndices: selection.targetIndices,
+        targetInputs: selection.targetInputs,
+        winStart: selection.winStart,
+        winEnd: selection.winEnd,
+        duration,
+        acc,
+        decisions,
       });
-      if (opts.signal.aborted || opts.runId !== currentRunId) return;
-
-      for (const [k, v] of result.decisions) {
-        decisions.set(k, v);
-      }
-
-      const nextItems = [...store.get().analysisItems];
-      // 按时间与文本映射结果回原位
-      const resultByKey = new Map<string, DanmakuDecisionItem>();
-      for (const item of result.items) {
-        resultByKey.set(`${item.time}::${item.text.trim()}`, item);
-      }
-      for (const idx of targetIndices) {
-        const orig = nextItems[idx];
-        const updated = resultByKey.get(`${orig.time}::${orig.text.trim()}`);
-        if (updated) nextItems[idx] = updated;
-      }
-
-      const merged = mergeStats(acc, result.stats, opts.profile);
-      acc = merged.acc;
-      const allComplete =
-        opts.sourceComplete && !nextItems.some((item) => item.source === "pending");
-      const now = Date.now();
-
-      store.patch({
-        analysisItems: nextItems,
-        stats: merged.stats,
-        analyzedProfileName: opts.profile.name,
-        analyzedAt: now,
-        analysisComplete: allComplete,
-        duration: duration || opts.duration,
-        phase: "done",
-      });
-
-      if (result.stats.requestCount > 0 || result.ruleHiddenCount > 0 || result.ruleShownCount > 0) {
-        store.pushLog(
-          `动态窗口 [${Math.floor(winStart)}s~${Math.ceil(winEnd)}s]：处理 ${targetInputs.length} 条` +
-            (result.stats.requestCount > 0
-              ? `，请求 ${result.stats.requestCount} 次，输入 ${result.stats.inputTokens} tokens`
-              : "（全部命中规则或已缓存）"),
-        );
-      }
-
-      if (opts.sourceComplete) {
-        const record: VideoAnalysisRecord = {
-          version: 2,
-          cid: opts.cid,
-          aid: opts.aid,
-          url: canonicalVideoUrl(opts.url),
-          title: opts.title,
-          duration: duration || opts.duration,
-          profileId: opts.profile.id,
-          profileName: opts.profile.name,
-          analyzedAt: now,
-          complete: allComplete,
-          stats: merged.stats,
-          items: nextItems,
-        };
-        await putVideoCache(record).catch(() => undefined);
-      }
-
-      if (allComplete) {
+      acc = passResult.acc;
+      if (passResult.allComplete) {
         clearWindowTimer();
-        store.pushLog(
-          `全集动态决策完成：总请求 ${merged.stats.requestCount} 次，费用 ${formatCost(merged.stats)}`,
-        );
       }
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
@@ -347,15 +454,6 @@ export async function restoreLastVideo(): Promise<boolean> {
       currentAbort?.abort();
       const abort = new AbortController();
       currentAbort = abort;
-      const initialDecisions = new Map<string, DecisionEntry>();
-      for (const item of cached.items) {
-        if (item.source !== "pending") {
-          initialDecisions.set(item.text.trim(), {
-            source: item.source,
-            probability: item.probability,
-          });
-        }
-      }
       startDynamicWindowScheduler({
         runId: currentRunId,
         cid,
@@ -366,14 +464,8 @@ export async function restoreLastVideo(): Promise<boolean> {
         sourceComplete: true,
         profile,
         signal: abort.signal,
-        initialAcc: {
-          requestCount: cached.stats.requestCount,
-          retryCount: cached.stats.retryCount,
-          inputTokens: cached.stats.inputTokens,
-          apiCostUsd: cached.stats.apiCostUsd,
-          hasApiBatch: cached.stats.requestCount > 0,
-        },
-        initialDecisions,
+        initialAcc: accFromStats(cached.stats),
+        initialDecisions: buildDecisionsMap(cached.items),
         immediate: true,
       });
     }
@@ -383,36 +475,35 @@ export async function restoreLastVideo(): Promise<boolean> {
   }
 }
 
-export async function analyzeEpisode(
-  opts: { mode?: "auto" | "manual"; resumeOnDone?: boolean; force?: boolean } = {},
-): Promise<{ ok: boolean; error?: string }> {
+export async function analyzeEpisode(opts: {
+  mode?: "manual" | "auto";
+  resumeOnDone?: boolean;
+  force?: boolean;
+}): Promise<{ ok: boolean; error?: string }> {
+  const mode = opts.mode || "manual";
+  const resume = opts.resumeOnDone ?? mode === "auto";
+  const resolvedProfile = store.getResolvedProfile();
+  const defaultRules = store.getDefaultProfile().rules;
+
   clearWindowTimer();
   currentAbort?.abort();
   const abort = new AbortController();
   currentAbort = abort;
   const runId = ++currentRunId;
-  const url = location.href;
-
-  const resolvedProfile = store.getResolvedProfile();
-  const defaultRules = store.getDefaultProfile().rules;
-  const mode = opts.mode ?? store.get().mode;
-  const resume = opts.resumeOnDone ?? store.get().resumeOnDone;
-
-  const active = () =>
-    runId === currentRunId &&
-    !abort.signal.aborted &&
-    videoNavigationKey(location.href) === videoNavigationKey(url);
+  const active = () => runId === currentRunId && !abort.signal.aborted;
   const guard = () => {
     checkAbort(abort.signal);
-    if (!active()) throw new DOMException("视频已切换", "AbortError");
+    if (runId !== currentRunId) throw new DOMException("已停止", "AbortError");
   };
+  const url = location.href;
 
   store.patch({ phase: "analyzing", errorMsg: "" });
   try {
     const info = await readEpisodeInfo();
     guard();
     if (!info?.cid) throw new Error("无法读取当前视频 cid");
-    const { cid, aid, title, cover, danmakuCount, duration, upName, videoDesc, videoTags, videoPart } = info;
+    const { cid, aid, title, cover, danmakuCount, duration, upName, videoDesc, videoTags, videoPart } =
+      info;
     void store.rememberVideoProfile(cid, resolvedProfile.id);
     store.resetForEpisode(cid, aid, title, cover, danmakuCount, duration, {
       upName,
@@ -426,15 +517,15 @@ export async function analyzeEpisode(
       `开始分析：${title || "当前视频"}（cid=${cid}，配置：${resolvedProfile.name}）`,
     );
 
+    let cached: VideoAnalysisRecord | null = null;
     if (!opts.force) {
-      let cached: VideoAnalysisRecord | null = null;
       try {
         cached = await getVideoCache(cid);
       } catch {
         // 缓存不可用时不阻止新分析
       }
       guard();
-      if (cached && (cached.complete || resolvedProfile.dynamicWindowSeconds <= 0)) {
+      if (cached && cached.complete) {
         applyRecordToStore(cached);
         store.pushLog(
           `已复用共享缓存（由「${cached.profileName}」分析，共 ${cached.items.length} 条弹幕）`,
@@ -449,6 +540,148 @@ export async function analyzeEpisode(
     if (mode === "auto") {
       await controlPlayback("pause");
       guard();
+    }
+
+    // 未完成缓存续跑：避免在全集模式误把半成品当作完成，也避免在动态窗口模式丢弃已分析结果
+    if (cached && !cached.complete) {
+      const existingDecisions = buildDecisionsMap(cached.items);
+      const effectiveDuration = duration || cached.duration;
+      const effectiveTitle = title || cached.title || "未命名视频";
+
+      if (effectiveProfile.dynamicWindowSeconds <= 0) {
+        const pendingIndices: number[] = [];
+        const pendingInputs: { text: string; time: number }[] = [];
+        for (let i = 0; i < cached.items.length; i++) {
+          const item = cached.items[i];
+          if (item.source === "pending") {
+            pendingIndices.push(i);
+            pendingInputs.push({ text: item.text, time: item.time });
+          }
+        }
+        store.pushLog(
+          `检测到未完成缓存，全集模式补齐剩余 ${pendingInputs.length}/${cached.items.length} 条待决策弹幕`,
+        );
+
+        let nextItems = [...cached.items];
+        let finalStats = cached.stats;
+        if (pendingInputs.length > 0) {
+          const result = await classifyDanmakuBatch(
+            pendingInputs,
+            effectiveProfile,
+            defaultRules,
+            {
+              signal: abort.signal,
+              existingDecisions,
+              onRetry: (batchIndex, { attempt, delayMs, status }) => {
+                if (active()) {
+                  store.pushLog(
+                    `补齐批次 #${batchIndex} HTTP ${status}，等待 ${(delayMs / 1000).toFixed(1)} 秒后重试（${attempt}/2）`,
+                  );
+                }
+              },
+              onProgress: (done, total) => {
+                if (!active()) return;
+                const alreadyDecided = cached!.items.length - pendingInputs.length;
+                const allTotal = cached!.items.length;
+                store.patch({
+                  analyzedCount: alreadyDecided + done,
+                  totalCount: allTotal,
+                  progress: allTotal ? (alreadyDecided + done) / allTotal : 1,
+                });
+              },
+            },
+          );
+          guard();
+          for (const idx of pendingIndices) {
+            const orig = nextItems[idx];
+            const dec = result.decisions.get(orig.text.trim());
+            if (dec) nextItems[idx] = { text: orig.text, time: orig.time, ...dec };
+          }
+          finalStats = mergeStats(accFromStats(cached.stats), result.stats, effectiveProfile).stats;
+        }
+
+        const now = Date.now();
+        store.patch({
+          analysisItems: nextItems,
+          stats: finalStats,
+          analyzedProfileName: resolvedProfile.name,
+          analyzedAt: now,
+          analysisComplete: true,
+          duration: effectiveDuration,
+          phase: "done",
+          errorMsg: "",
+        });
+        store.pushLog(
+          `全集补齐完成：共 ${nextItems.length} 条弹幕，总请求 ${finalStats.requestCount} 次，费用 ${formatCost(finalStats)}`,
+        );
+
+        await putVideoCache({
+          version: 2,
+          cid,
+          aid,
+          url: canonicalVideoUrl(url),
+          title: effectiveTitle,
+          duration: effectiveDuration,
+          profileId: resolvedProfile.id,
+          profileName: resolvedProfile.name,
+          analyzedAt: now,
+          complete: true,
+          stats: finalStats,
+          items: nextItems,
+        }).catch(() => undefined);
+
+        guard();
+        if (mode === "auto" && resume) await controlPlayback("play");
+        return { ok: true };
+      }
+
+      // 动态窗口模式下复用未完成缓存并续跑当前窗口
+      const winSeconds = effectiveProfile.dynamicWindowSeconds;
+      store.pushLog(
+        `复用未完成共享缓存（共 ${cached.items.length} 条），按 ${winSeconds} 秒窗口继续增量决策`,
+      );
+      const { currentTime, duration: liveDuration } = await readPlaybackTime();
+      guard();
+      const winStart = Math.max(0, currentTime - 2);
+      const winEnd = currentTime + winSeconds;
+      const selection = selectRangeTargets(cached.items, winStart, winEnd);
+      const winCtx: WindowContext = {
+        runId,
+        cid,
+        aid,
+        url,
+        title: effectiveTitle,
+        duration: liveDuration || effectiveDuration,
+        sourceComplete: true,
+        profile: effectiveProfile,
+        signal: abort.signal,
+      };
+
+      const passResult = await executeWindowPass({
+        ctx: winCtx,
+        items: cached.items,
+        targetIndices: selection.targetIndices,
+        targetInputs: selection.targetInputs,
+        winStart,
+        winEnd,
+        duration: liveDuration || effectiveDuration,
+        acc: accFromStats(cached.stats),
+        decisions: existingDecisions,
+        isInitial: true,
+      });
+      guard();
+
+      if (!passResult.allComplete) {
+        startDynamicWindowScheduler({
+          ...winCtx,
+          initialAcc: passResult.acc,
+          initialDecisions: existingDecisions,
+        });
+      }
+
+      guard();
+      if (mode === "auto" && resume) await controlPlayback("play");
+      return { ok: true };
     }
 
     store.pushLog("正在拉取完整弹幕数据…");
@@ -517,7 +750,6 @@ export async function analyzeEpisode(
         analyzedProfileName: resolvedProfile.name,
         analyzedAt: now,
         analysisComplete: source.complete,
-        handledEp: String(cid),
         phase: "done",
         errorMsg: "",
       });
@@ -570,99 +802,39 @@ export async function analyzeEpisode(
     const effectiveDuration = liveDuration || duration;
     const winStart = Math.max(0, currentTime - 2);
     const winEnd = currentTime + winSeconds;
+    const firstSelection = selectRangeTargets(pendingItems, winStart, winEnd);
+    const decisions = new Map<string, DecisionEntry>();
+    const winCtx: WindowContext = {
+      runId,
+      cid,
+      aid,
+      url,
+      title: title || "未命名视频",
+      duration: effectiveDuration,
+      sourceComplete: source.complete,
+      profile: effectiveProfile,
+      signal: abort.signal,
+    };
 
-    const firstIndices: number[] = [];
-    const firstInputs: { text: string; time: number }[] = [];
-    for (let i = 0; i < pendingItems.length; i++) {
-      if (pendingItems[i].time >= winStart && pendingItems[i].time <= winEnd) {
-        firstIndices.push(i);
-        firstInputs.push({ text: pendingItems[i].text, time: pendingItems[i].time });
-      }
-    }
-
-    const firstResult = await classifyDanmakuBatch(
-      firstInputs,
-      effectiveProfile,
-      defaultRules,
-      {
-        signal: abort.signal,
-        onRetry: (batchIndex, { attempt, delayMs, status }) => {
-          if (active()) {
-            store.pushLog(
-              `首窗批次 #${batchIndex} HTTP ${status}，等待 ${(delayMs / 1000).toFixed(1)} 秒后重试（${attempt}/2）`,
-            );
-          }
-        },
-      },
-    );
+    const firstPass = await executeWindowPass({
+      ctx: winCtx,
+      items: pendingItems,
+      targetIndices: firstSelection.targetIndices,
+      targetInputs: firstSelection.targetInputs,
+      winStart,
+      winEnd,
+      duration: effectiveDuration,
+      acc: accFromStats(),
+      decisions,
+      isInitial: true,
+    });
     guard();
 
-    const resultByKey = new Map<string, DanmakuDecisionItem>();
-    for (const item of firstResult.items) {
-      resultByKey.set(`${item.time}::${item.text.trim()}`, item);
-    }
-    for (const idx of firstIndices) {
-      const orig = pendingItems[idx];
-      const updated = resultByKey.get(`${orig.time}::${orig.text.trim()}`);
-      if (updated) pendingItems[idx] = updated;
-    }
-
-    const allComplete =
-      source.complete && !pendingItems.some((item) => item.source === "pending");
-    const now = Date.now();
-    store.patch({
-      analysisItems: pendingItems,
-      stats: firstResult.stats,
-      analyzedProfileName: resolvedProfile.name,
-      analyzedAt: now,
-      analysisComplete: allComplete,
-      duration: effectiveDuration,
-      handledEp: String(cid),
-      phase: "done",
-      errorMsg: "",
-    });
-
-    store.pushLog(
-      `首窗 [${Math.floor(winStart)}s~${Math.ceil(winEnd)}s] 完成：处理 ${firstInputs.length}/${pendingItems.length} 条，` +
-        `请求 ${firstResult.stats.requestCount} 次，费用 ${formatCost(firstResult.stats)}`,
-    );
-
-    if (source.complete) {
-      await putVideoCache({
-        version: 2,
-        cid,
-        aid,
-        url: canonicalVideoUrl(url),
-        title: title || "未命名视频",
-        duration: effectiveDuration,
-        profileId: resolvedProfile.id,
-        profileName: resolvedProfile.name,
-        analyzedAt: now,
-        complete: allComplete,
-        stats: firstResult.stats,
-        items: pendingItems,
-      }).catch(() => undefined);
-    }
-
-    if (!allComplete) {
+    if (!firstPass.allComplete) {
       startDynamicWindowScheduler({
-        runId,
-        cid,
-        aid,
-        url,
-        title: title || "未命名视频",
-        duration: effectiveDuration,
-        sourceComplete: source.complete,
-        profile: effectiveProfile,
-        signal: abort.signal,
-        initialAcc: {
-          requestCount: firstResult.stats.requestCount,
-          retryCount: firstResult.stats.retryCount,
-          inputTokens: firstResult.stats.inputTokens,
-          apiCostUsd: firstResult.stats.apiCostUsd,
-          hasApiBatch: firstResult.stats.requestCount > 0,
-        },
-        initialDecisions: firstResult.decisions,
+        ...winCtx,
+        initialAcc: firstPass.acc,
+        initialDecisions: decisions,
       });
     }
 
@@ -678,7 +850,6 @@ export async function analyzeEpisode(
         analysisItems: [],
         progress: 0,
         analyzedCount: 0,
-        handledEp: null,
       });
     } else {
       store.pushLog(`出错：${message}`);
@@ -704,7 +875,6 @@ export function stop(resumePlayback = true): void {
   if (running) {
     store.patch({
       phase: "idle",
-      handledEp: null,
       analysisItems: [],
       progress: 0,
       analyzedCount: 0,
@@ -714,16 +884,4 @@ export function stop(resumePlayback = true): void {
     store.pushLog("已停止分析");
     if (resumePlayback && store.get().mode === "auto") void controlPlayback("play");
   }
-}
-
-export async function reset(): Promise<void> {
-  stop(false);
-  store.patch({
-    handledEp: null,
-    phase: "idle",
-    analysisItems: [],
-    progress: 0,
-    analyzedCount: 0,
-    totalCount: 0,
-  });
 }

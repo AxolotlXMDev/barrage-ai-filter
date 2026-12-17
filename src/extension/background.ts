@@ -9,13 +9,14 @@ import type {
   VideoCacheGetPayload,
   VideoCacheListPayload,
 } from "./messages";
-import { toVideoCacheSummary, validVideoRecord } from "./video-cache";
+import { toVideoCacheSummary, validVideoRecord, validVideoSummary } from "./video-cache";
 
 const pendingRequests = new Map<string, AbortController>();
 
 const DATABASE_NAME = "barrage-ai-filter";
-const DATABASE_VERSION = 1;
+const DATABASE_VERSION = 2;
 const STORE_NAME = "video-results";
+const SUMMARY_STORE_NAME = "video-summaries";
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
@@ -42,8 +43,28 @@ function openDatabase(): Promise<IDBDatabase> {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
-      if (!database.objectStoreNames.contains(STORE_NAME)) {
+      const upgradeTx = request.transaction;
+      const hadResultsStore = database.objectStoreNames.contains(STORE_NAME);
+      if (!hadResultsStore) {
         database.createObjectStore(STORE_NAME, { keyPath: "cid" });
+      }
+      if (!database.objectStoreNames.contains(SUMMARY_STORE_NAME)) {
+        const summaryStore = database.createObjectStore(SUMMARY_STORE_NAME, {
+          keyPath: "cid",
+        });
+        // v1 -> v2 无损迁移：流式遍历旧表并生成轻量摘要，避免一次性将全量弹幕读入内存
+        if (hadResultsStore && upgradeTx) {
+          const resultsStore = upgradeTx.objectStore(STORE_NAME);
+          const cursorReq = resultsStore.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            if (validVideoRecord(cursor.value)) {
+              summaryStore.put(toVideoCacheSummary(cursor.value));
+            }
+            cursor.continue();
+          };
+        }
       }
     };
     request.onsuccess = () => {
@@ -77,8 +98,9 @@ async function cacheGet(cid: number): Promise<VideoCacheGetPayload> {
 async function cachePut(record: VideoAnalysisRecord): Promise<{ ok: true }> {
   if (!validVideoRecord(record)) throw new Error("视频分析结果无效");
   const db = await openDatabase();
-  const tx = db.transaction(STORE_NAME, "readwrite");
+  const tx = db.transaction([STORE_NAME, SUMMARY_STORE_NAME], "readwrite");
   tx.objectStore(STORE_NAME).put(record);
+  tx.objectStore(SUMMARY_STORE_NAME).put(toVideoCacheSummary(record));
   await transactionComplete(tx);
   return { ok: true };
 }
@@ -90,10 +112,12 @@ async function cacheBulkPut(
     if (!validVideoRecord(record)) throw new Error("存在无效的视频分析记录");
   }
   const db = await openDatabase();
-  const tx = db.transaction(STORE_NAME, "readwrite");
-  const store = tx.objectStore(STORE_NAME);
+  const tx = db.transaction([STORE_NAME, SUMMARY_STORE_NAME], "readwrite");
+  const resultsStore = tx.objectStore(STORE_NAME);
+  const summaryStore = tx.objectStore(SUMMARY_STORE_NAME);
   for (const record of records) {
-    store.put(record);
+    resultsStore.put(record);
+    summaryStore.put(toVideoCacheSummary(record));
   }
   await transactionComplete(tx);
   return { ok: true, count: records.length };
@@ -101,22 +125,22 @@ async function cacheBulkPut(
 
 async function cacheDelete(cid: number): Promise<{ ok: true }> {
   const db = await openDatabase();
-  const tx = db.transaction(STORE_NAME, "readwrite");
+  const tx = db.transaction([STORE_NAME, SUMMARY_STORE_NAME], "readwrite");
   tx.objectStore(STORE_NAME).delete(cid);
+  tx.objectStore(SUMMARY_STORE_NAME).delete(cid);
   await transactionComplete(tx);
   return { ok: true };
 }
 
 async function cacheList(): Promise<VideoCacheListPayload> {
   const db = await openDatabase();
-  const tx = db.transaction(STORE_NAME, "readonly");
+  const tx = db.transaction(SUMMARY_STORE_NAME, "readonly");
   const [all] = await Promise.all([
-    requestResult(tx.objectStore(STORE_NAME).getAll()),
+    requestResult(tx.objectStore(SUMMARY_STORE_NAME).getAll()),
     transactionComplete(tx),
   ]);
   const summaries = (all as unknown[])
-    .filter(validVideoRecord)
-    .map(toVideoCacheSummary)
+    .filter(validVideoSummary)
     .sort((a, b) => b.analyzedAt - a.analyzedAt);
   return { ok: true, summaries };
 }
@@ -136,12 +160,14 @@ async function cacheExportAll(): Promise<VideoCacheExportAllPayload> {
 
 async function cacheClear(): Promise<VideoCacheClearPayload> {
   const db = await openDatabase();
-  const tx = db.transaction(STORE_NAME, "readwrite");
-  const store = tx.objectStore(STORE_NAME);
-  const countReq = store.count();
+  const tx = db.transaction([STORE_NAME, SUMMARY_STORE_NAME], "readwrite");
+  const resultsStore = tx.objectStore(STORE_NAME);
+  const summaryStore = tx.objectStore(SUMMARY_STORE_NAME);
+  const countReq = resultsStore.count();
   const count = await new Promise<number>((resolve, reject) => {
     countReq.onsuccess = () => {
-      store.clear();
+      resultsStore.clear();
+      summaryStore.clear();
       resolve(countReq.result);
     };
     countReq.onerror = () => reject(countReq.error);
